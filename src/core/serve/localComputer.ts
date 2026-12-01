@@ -4,18 +4,23 @@
  * the computer (for the MCP server) with no network hop: the same builders the
  * REST routes serve, the same slug→entry resolution server.ts does, returning
  * the typed responses (or undefined for not-found) the interface promises.
+ *
+ * Nothing is read up front. Each method awaits only the tables it needs (see
+ * tables.ts), and the stores over them are built on first use, so a reading
+ * request never pays for the vocabulary or the postings.
  */
 
-import type { ServeArtefacts } from "../artefacts.ts";
+import type { CatalogueArtefact, WorkEntry } from "../artefacts.ts";
+import type { Blobs } from "../blobs.ts";
 import {
-  type BlockStore,
-  type DtmStore,
+  createBlockStore,
+  createDtmStore,
+  createTokenStore,
+  createTopicsStore,
   findAuthorEntry,
   findEditionEntry,
-  type TokenStore,
-  type TopicsStore,
 } from "./store.ts";
-import type { WorkEntry } from "../artefacts.ts";
+import { once, type Tables } from "./tables.ts";
 import {
   catalogueResponse,
   collocationsResponse,
@@ -38,42 +43,39 @@ import type { Computer } from "../../types.ts";
 const lower = (slug: string): string => slug.toLowerCase();
 const lowerPath = (path: string[]): string[] => path.map(lower);
 
-export const localComputer = (
-  artefacts: ServeArtefacts,
-  store: BlockStore,
-  tokens: TokenStore,
-  dtm: DtmStore,
-  topics: TopicsStore,
-): Computer => {
-  // Every work keyed by its host path `<hostSlug>/<workSlug>` — a single author's
-  // slug, or a joint slug ("astell-norris") for a co-authored work. This is the
-  // one URL a work lives at; the co-authored work is reached only by its joint
-  // host, not under either author.
-  const byHost = new Map<string, WorkEntry>();
-  for (const a of artefacts.catalogue.authors) {
-    for (const w of a.works) {
-      byHost.set(`${w.meta.hostSlug}/${w.meta.slug}`, w);
-    }
-  }
+export const localComputer = (tables: Tables, blobs: Blobs): Computer => {
+  const store = once(async () =>
+    createBlockStore(await tables.reading(), blobs)
+  );
+  const tokens = once(async () =>
+    createTokenStore(await tables.reading(), blobs)
+  );
+  const dtm = createDtmStore(blobs);
+  const topics = createTopicsStore(blobs);
+  const hosts = once(async () => indexHosts(await tables.catalogue()));
 
   // Resolve a work by its host path, and the full list of its authors (so every
   // response carries them). Slugs are lowercased to match the HTTP routes
   // (server.ts lowercases every path segment).
-  const authorWork = (host: string, work: string) => {
+  const authorWork = async (host: string, work: string) => {
+    const [catalogue, byHost] = await Promise.all([
+      tables.catalogue(),
+      hosts(),
+    ]);
     const workEntry = byHost.get(`${lower(host)}/${lower(work)}`);
     if (workEntry === undefined) return undefined;
     // The work's authors, mapped to their metadata for the response; every slug
     // names a catalogue author (the build registered the work under each).
     const authors = workEntry.meta.authorSlugs.map(
-      (slug) => findAuthorEntry(artefacts.catalogue, slug)!.meta,
+      (slug) => findAuthorEntry(catalogue, slug)!.meta,
     );
     return { authors, work: workEntry };
   };
 
   // As above, plus an edition entry, defaulting to the work's canonical edition
   // when none is named — the same default the HTTP routes apply.
-  const resolve = (author: string, work: string, edition?: string) => {
-    const pair = authorWork(author, work);
+  const resolve = async (author: string, work: string, edition?: string) => {
+    const pair = await authorWork(author, work);
     if (pair === undefined) return undefined;
     const editionEntry = findEditionEntry(
       pair.work,
@@ -85,33 +87,31 @@ export const localComputer = (
   };
 
   return {
-    catalogue: () => Promise.resolve(catalogueResponse(artefacts.catalogue)),
-    edition: (author, work, edition, version) => {
-      const found = resolve(author, work, edition);
-      return found === undefined ? Promise.resolve(undefined) : editionResponse(
-        store,
+    catalogue: async () => catalogueResponse(await tables.catalogue()),
+    edition: async (author, work, edition, version) => {
+      const found = await resolve(author, work, edition);
+      return found === undefined ? undefined : editionResponse(
+        await store(),
         found.authors,
         found.work,
         found.edition,
         version,
       );
     },
-    fullText: (author, work, edition, version) => {
-      const found = resolve(author, work, edition);
-      return found === undefined
-        ? Promise.resolve(undefined)
-        : fullTextResponse(
-          store,
-          found.authors,
-          found.work,
-          found.edition,
-          version,
-        );
+    fullText: async (author, work, edition, version) => {
+      const found = await resolve(author, work, edition);
+      return found === undefined ? undefined : fullTextResponse(
+        await store(),
+        found.authors,
+        found.work,
+        found.edition,
+        version,
+      );
     },
-    section: (author, work, edition, path, version) => {
-      const found = resolve(author, work, edition);
-      return found === undefined ? Promise.resolve(undefined) : sectionResponse(
-        store,
+    section: async (author, work, edition, path, version) => {
+      const found = await resolve(author, work, edition);
+      return found === undefined ? undefined : sectionResponse(
+        await store(),
         found.authors,
         found.work,
         found.edition,
@@ -119,48 +119,65 @@ export const localComputer = (
         version,
       );
     },
-    sectionFullText: (author, work, edition, path, version) => {
-      const found = resolve(author, work, edition);
-      return found === undefined
-        ? Promise.resolve(undefined)
-        : sectionFullTextResponse(
-          store,
-          found.authors,
-          found.work,
-          found.edition,
-          lowerPath(path),
-          version,
-        );
-    },
-    compare: (author, work, a, b) => {
-      const pair = authorWork(author, work);
-      // compareResponse resolves the two edition slugs itself.
-      return pair === undefined ? Promise.resolve(undefined) : Promise.resolve(
-        compareResponse(pair.authors, pair.work, lower(a), lower(b)),
+    sectionFullText: async (author, work, edition, path, version) => {
+      const found = await resolve(author, work, edition);
+      return found === undefined ? undefined : sectionFullTextResponse(
+        await store(),
+        found.authors,
+        found.work,
+        found.edition,
+        lowerPath(path),
+        version,
       );
     },
-    compareSection: (author, work, a, b, path, version) => {
-      const pair = authorWork(author, work);
+    compare: async (author, work, a, b) => {
+      const pair = await authorWork(author, work);
+      // compareResponse resolves the two edition slugs itself.
       return pair === undefined
-        ? Promise.resolve(undefined)
-        : compareSectionResponse(
-          store,
-          pair.authors,
-          pair.work,
-          lower(a),
-          lower(b),
-          lowerPath(path),
-          version,
-        );
+        ? undefined
+        : compareResponse(pair.authors, pair.work, lower(a), lower(b));
     },
-    search: (params) => searchResponse(store, artefacts, params),
-    frequency: (params) =>
-      Promise.resolve(frequencyResponse(artefacts, params)),
-    concordance: (params) => concordanceResponse(store, artefacts, params),
-    keywords: (params) => Promise.resolve(keywordsResponse(artefacts, params)),
-    collocations: (params) => collocationsResponse(tokens, artefacts, params),
-    similar: (params) => similarResponse(dtm, artefacts, params),
-    topics: (params) => topicsResponse(topics, artefacts, params),
-    topicMix: (params) => topicMixResponse(topics, artefacts, params),
+    compareSection: async (author, work, a, b, path, version) => {
+      const pair = await authorWork(author, work);
+      return pair === undefined ? undefined : compareSectionResponse(
+        await store(),
+        pair.authors,
+        pair.work,
+        lower(a),
+        lower(b),
+        lowerPath(path),
+        version,
+      );
+    },
+    search: async (params) =>
+      searchResponse(await store(), await tables.analysis(), params),
+    frequency: async (params) =>
+      frequencyResponse(await tables.analysis(), params),
+    concordance: async (params) =>
+      concordanceResponse(await store(), await tables.analysis(), params),
+    keywords: async (params) =>
+      keywordsResponse(await tables.analysis(), params),
+    collocations: async (params) =>
+      collocationsResponse(await tokens(), await tables.analysis(), params),
+    similar: async (params) =>
+      similarResponse(dtm, await tables.analysis(), params),
+    topics: async (params) =>
+      topicsResponse(topics, await tables.analysis(), params),
+    topicMix: async (params) =>
+      topicMixResponse(topics, await tables.analysis(), params),
   };
+};
+
+/**
+ * Every work keyed by its host path `<hostSlug>/<workSlug>` — a single author's
+ * slug, or a joint slug ("astell-norris") for a co-authored work. This is the
+ * one URL a work lives at; the co-authored work is reached only by its joint
+ * host, not under either author.
+ */
+const indexHosts = (catalogue: CatalogueArtefact): Map<string, WorkEntry> => {
+  const byHost = new Map<string, WorkEntry>();
+  for (const a of catalogue.authors) {
+    for (const w of a.works) byHost.set(`${w.meta.hostSlug}/${w.meta.slug}`, w);
+  }
+  return byHost;
 };

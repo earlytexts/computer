@@ -50,11 +50,14 @@ export const createRateLimiter = (
 };
 
 /**
- * The key identifying a client: the first X-Forwarded-For hop if present
- * (set by a reverse proxy, or by davidhume forwarding its visitor's IP),
- * otherwise the connection's remote address.
+ * The key identifying a client: Cloudflare's `cf-connecting-ip` when present
+ * (set by the edge in front of a Worker, which the client cannot forge there),
+ * else the first X-Forwarded-For hop (set by a reverse proxy, or by a site
+ * forwarding its visitor's IP), otherwise the connection's remote address.
  */
 export const clientKey = (req: Request, remoteAddr?: string): string => {
+  const connecting = req.headers.get("cf-connecting-ip");
+  if (connecting !== null && connecting !== "") return connecting;
   const forwarded = req.headers.get("x-forwarded-for");
   const first = forwarded?.split(",")[0].trim();
   return first !== undefined && first !== "" ? first : remoteAddr ?? "unknown";

@@ -14,14 +14,16 @@
     "test": "deno test --allow-read --allow-write --allow-env --allow-run --allow-net tests",
     "test:coverage": "deno test --allow-read --allow-write --allow-env --allow-run --allow-net --coverage --coverage-raw-data-only tests && deno coverage coverage --include=/computer/",
     "check": "deno check src tests scripts && deno lint",
+    "worker:dev": "wrangler dev --var BUILD_ID:local",
+    "worker:seed": "deno run --allow-net --allow-read --allow-env scripts/seed-local-r2.ts",
     "fmt": "deno fmt",
     "fmt:check": "deno fmt --check"
   },
   "nodeModulesDir": "auto",
   "imports": {
-    "@earlytexts/corpus/wire": "jsr:@earlytexts/corpus@^0.15.0/wire",
-    "@earlytexts/corpus/test": "jsr:@earlytexts/corpus@^0.15.0/test",
-    "@earlytexts/markit": "jsr:@earlytexts/markit@4.1.0",
+    "@earlytexts/corpus/wire": "jsr:@earlytexts/corpus@^0.15.2/wire",
+    "@earlytexts/corpus/test": "jsr:@earlytexts/corpus@^0.15.2/test",
+    "@earlytexts/markit": "jsr:@earlytexts/markit@4.3.0",
     "@modelcontextprotocol/sdk/": "npm:/@modelcontextprotocol/sdk@1.29.0/",
     "@std/assert": "jsr:@std/assert@^1.0.0"
   },

@@ -18,7 +18,7 @@ import {
   subsectionCompareCorpus,
   vectorCorpus,
 } from "../corpus.ts";
-import type { Computer } from "../../src/types.ts";
+import { type Computer, UnavailableError } from "../../src/types.ts";
 
 const textHandlerFor = (computer: Computer) => {
   const handle = createHandler({ computer });
@@ -231,37 +231,78 @@ Deno.test("the HTTP routes accept a missing q as the empty query", async () => {
   }
 });
 
-Deno.test("the handler reads the client address from the connection info", async () => {
+Deno.test("the handler keys clients by edge IP, forwarded IP, then connection", async () => {
   const handle = createHandler({
     computer: await testComputer(),
     rateLimit: { ratePerSecond: 1, burst: 1 },
     now: () => 0,
   });
-  const info = (transport: "tcp" | "unix") =>
-    ({
-      remoteAddr: { transport, hostname: "10.0.0.5", port: 1 },
-    }) as Deno.ServeHandlerInfo;
-  // A TCP peer with no forwarded-for header is keyed by its connection address.
-  const a = await handle(
-    new Request("http://localhost/catalogue"),
-    info("tcp"),
+  const status = async (
+    headers: Record<string, string>,
+    remoteAddr?: string,
+  ): Promise<number> => {
+    const response = await handle(
+      new Request("http://localhost/catalogue", { headers }),
+      remoteAddr,
+    );
+    await response.body?.cancel();
+    return response.status;
+  };
+  // A peer with no headers is keyed by its connection address.
+  assertEquals(await status({}, "10.0.0.5"), 200);
+  assertEquals(await status({}, "10.0.0.5"), 429); // same peer, burst spent
+  // Cloudflare's cf-connecting-ip outranks both X-Forwarded-For and the peer.
+  assertEquals(
+    await status(
+      { "cf-connecting-ip": "203.0.113.7", "x-forwarded-for": "10.0.0.5" },
+      "10.0.0.5",
+    ),
+    200,
   );
-  assertEquals(a.status, 200);
-  await a.body?.cancel();
-  const b = await handle(
-    new Request("http://localhost/catalogue"),
-    info("tcp"),
+  assertEquals(await status({ "cf-connecting-ip": "203.0.113.7" }), 429);
+  // No address at all falls back to one shared key.
+  assertEquals(await status({}), 200);
+  assertEquals(await status({}), 429);
+});
+
+Deno.test("an external limiter replaces the in-process bucket", async () => {
+  const keys: string[] = [];
+  const handle = createHandler({
+    computer: await testComputer(),
+    // Ignored: the external limiter takes precedence.
+    rateLimit: { ratePerSecond: 1000, burst: 1000 },
+    limit: (key) => {
+      keys.push(key);
+      return Promise.resolve(key !== "198.51.100.9");
+    },
+  });
+  const status = async (ip: string): Promise<number> => {
+    const response = await handle(
+      new Request("http://localhost/catalogue", {
+        headers: { "cf-connecting-ip": ip },
+      }),
+    );
+    await response.body?.cancel();
+    return response.status;
+  };
+  assertEquals(await status("198.51.100.1"), 200);
+  assertEquals(await status("198.51.100.9"), 429);
+  assertEquals(keys, ["198.51.100.1", "198.51.100.9"]);
+});
+
+Deno.test("a route the deployment cannot serve is a 503 with its reason", async () => {
+  const computer = await testComputer();
+  const handle = createHandler({
+    computer: {
+      ...computer,
+      keywords: () => Promise.reject(new UnavailableError("not here")),
+    },
+  });
+  const response = await handle(
+    new Request("http://localhost/keywords?author=test"),
   );
-  assertEquals(b.status, 429); // same peer, burst exhausted
-  await b.body?.cancel();
-  // A non-TCP transport has no usable address: the connection-address branch is
-  // skipped (the request is keyed by the shared fallback instead).
-  const c = await handle(
-    new Request("http://localhost/catalogue"),
-    info("unix"),
-  );
-  assert(c.status === 200 || c.status === 429);
-  await c.body?.cancel();
+  assertEquals(response.status, 503);
+  assertEquals((await response.json()).error, "not here");
 });
 
 Deno.test("the universe filter, keyword scope, and vector target cover their arms", async () => {

@@ -90,15 +90,21 @@ import {
   renderTopicMix,
   renderTopics,
 } from "./render.ts";
-import type { Computer, Version } from "./types.ts";
+import { type Computer, UnavailableError, type Version } from "./types.ts";
 
 export type Api = {
   /** The computer the routes call; the same interface MCP and the client use. */
   computer: Computer;
-  /** Per-client token bucket; omit to disable rate limiting. */
+  /** Per-client in-process token bucket (local serving); omit to disable. */
   rateLimit?: RateLimiterOptions;
   /** Clock for the rate limiter; defaults to `Date.now` (injected in tests). */
   now?: () => number;
+  /**
+   * An external per-client limiter, consulted instead of `rateLimit` — a
+   * Worker's rate-limiting binding, since an in-process bucket is per isolate
+   * and so useless there. Resolves false to refuse the request.
+   */
+  limit?: (key: string) => Promise<boolean>;
 };
 
 /** ?version for text routes: edited (default), original, or both. */
@@ -439,31 +445,26 @@ const route = async (computer: Computer, url: URL): Promise<Response> => {
   );
 };
 
+/**
+ * The request handler over an `Api`. `remoteAddr` is the connection's client
+ * address where the runtime exposes one (Deno.serve); a Worker passes nothing
+ * and the client is keyed by Cloudflare's `cf-connecting-ip` header instead
+ * (see clientKey).
+ */
 export const createHandler = (api: Api) => {
   // The MCP server is mounted on the same computer, served over Streamable HTTP
   // at /mcp (POST/GET/DELETE), alongside the REST routes.
   const mcp = createMcpHandler(api.computer);
-  const limiter = api.rateLimit === undefined
-    ? undefined
-    : createRateLimiter(api.rateLimit);
-  const now = api.now ?? Date.now;
-  return async (
-    req: Request,
-    info?: Deno.ServeHandlerInfo,
-  ): Promise<Response> => {
-    const remoteAddr = info === undefined || info.remoteAddr.transport !== "tcp"
-      ? undefined
-      : info.remoteAddr.hostname;
-    if (limiter !== undefined) {
-      if (!limiter.allow(clientKey(req, remoteAddr), now())) {
-        return new Response(
-          JSON.stringify({ error: "rate limit exceeded" }),
-          {
-            status: 429,
-            headers: { ...HEADERS, "retry-after": "1" },
-          },
-        );
-      }
+  const allow = admission(api);
+  return async (req: Request, remoteAddr?: string): Promise<Response> => {
+    if (!await allow(clientKey(req, remoteAddr))) {
+      return new Response(
+        JSON.stringify({ error: "rate limit exceeded" }),
+        {
+          status: 429,
+          headers: { ...HEADERS, "retry-after": "1" },
+        },
+      );
     }
     // MCP owns its own methods (POST/GET/DELETE), so it must come before the
     // GET-only guard the REST routes rely on.
@@ -478,10 +479,24 @@ export const createHandler = (api: Api) => {
     try {
       return await route(api.computer, new URL(req.url));
     } catch (error) {
-      // A malformed parameter is the client's fault (400); anything else is ours.
+      // A malformed parameter is the client's fault (400); a route this
+      // deployment cannot serve is a known gap (503); anything else is ours.
       if (error instanceof ParamError) return badRequest(error.message);
+      if (error instanceof UnavailableError) {
+        return json({ error: error.message }, 503);
+      }
       console.error(error);
       return json({ error: "internal error" }, 500);
     }
   };
+};
+
+/** The rate-limit decision: the external limiter, else the in-process bucket,
+ * else let everything through. */
+const admission = (api: Api): (key: string) => Promise<boolean> => {
+  if (api.limit !== undefined) return api.limit;
+  if (api.rateLimit === undefined) return () => Promise.resolve(true);
+  const limiter = createRateLimiter(api.rateLimit);
+  const now = api.now ?? Date.now;
+  return (key) => Promise.resolve(limiter.allow(key, now()));
 };

@@ -1,11 +1,9 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import {
-  ARTEFACT_FILES,
-  type Manifest,
-  parseArtefacts,
-} from "../src/core/artefacts.ts";
+import { ARTEFACT_FILES, type Manifest } from "../src/core/artefacts.ts";
+import { memoryBlobs } from "../src/core/blobs.ts";
 import { createBlockStore } from "../src/core/serve/store.ts";
-import { denoIo } from "../src/core/io.ts";
+import { loadTables } from "../src/core/serve/tables.ts";
+import { denoIo, fsBlobs } from "../src/core/io.ts";
 import { extractText } from "../src/core/text/mod.ts";
 import { testData, unitText } from "./helpers.ts";
 
@@ -21,16 +19,20 @@ Deno.test("io round-trips artefacts through a directory", async () => {
   try {
     await denoIo.writeArtefacts(dir, data.files);
 
-    const manifest = await denoIo.readManifest(dir);
-    assertEquals(manifest, data.artefacts.manifest);
-
-    const artefacts = parseArtefacts(await denoIo.readArtefacts(dir));
+    const blobs = denoIo.blobs(dir);
+    const artefacts = await loadTables(blobs).analysis();
     assertEquals(artefacts.manifest, data.artefacts.manifest);
     assertEquals(artefacts.vocab, data.artefacts.vocab);
     assertEquals(artefacts.units, data.artefacts.units);
+    // The postings read back by range match the in-memory build's.
+    const ids = data.artefacts.vocab.surfaces.map((_, id) => id);
+    assertEquals(
+      await artefacts.postings.surfaces(ids),
+      await data.artefacts.postings.surfaces(ids),
+    );
 
     // Block content reads back from the per-edition files by byte range.
-    const store = createBlockStore(artefacts, denoIo.blockReader(dir));
+    const store = createBlockStore(artefacts, blobs);
     for (let i = 0; i < artefacts.units.edition.length; i++) {
       assertEquals(
         extractText(await store.unitBlock(i)).text,
@@ -42,8 +44,11 @@ Deno.test("io round-trips artefacts through a directory", async () => {
   }
 });
 
-Deno.test("readManifest returns null when the directory is absent", async () => {
-  assertEquals(await denoIo.readManifest("/no/such/computer-dir"), null);
+Deno.test("fsBlobs reads null for anything absent", async () => {
+  const blobs = fsBlobs("/no/such/computer-dir");
+  assertEquals(await blobs.get(ARTEFACT_FILES.manifest), null);
+  assertEquals(await blobs.getText(ARTEFACT_FILES.manifest), null);
+  assertEquals(await blobs.getRange(ARTEFACT_FILES.postings, 0, 4), null);
 });
 
 Deno.test("the corpus fingerprint tracks content, not mtime", async () => {
@@ -87,45 +92,33 @@ Deno.test("writeArtefacts creates a fresh directory that does not yet exist", as
   const dir = `${base}/not/created/yet`; // readDir on it will throw → treated empty
   try {
     await denoIo.writeArtefacts(dir, data.files);
-    assert((await denoIo.readManifest(dir)) !== null);
+    assert((await fsBlobs(dir).getText(ARTEFACT_FILES.manifest)) !== null);
   } finally {
     await Deno.remove(base, { recursive: true });
   }
 });
 
-Deno.test("the block reader returns null for missing block and token files", async () => {
+Deno.test("a range read past the end of a file comes back short", async () => {
   const dir = await Deno.makeTempDir({ prefix: "computer-io-" });
   try {
-    const reader = denoIo.blockReader(dir);
-    assertEquals(await reader.readText("absent/blocks.jsonl"), null);
-    assertEquals(await reader.readBytes("absent/tokens.bin"), null);
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-});
-
-Deno.test("readRange past the end of a file is an error", async () => {
-  const dir = await Deno.makeTempDir({ prefix: "computer-io-" });
-  try {
-    await Deno.writeFile(`${dir}/small.bin`, new Uint8Array([1, 2, 3]));
-    const reader = denoIo.blockReader(dir);
-    // Reading the three bytes back is fine.
+    await Deno.writeFile(`${dir}/small.bin`, new Uint8Array([1, 2, 3, 4]));
+    const blobs = fsBlobs(dir);
     assertEquals(
-      await reader.readRange("small.bin", 0, 3),
-      new Uint8Array([1, 2, 3]),
+      await blobs.getRange("small.bin", 1, 2),
+      new Uint8Array([2, 3]),
     );
-    // Asking for more than the file holds hits EOF before the length is met.
-    await assertRejects(
-      () => reader.readRange("small.bin", 0, 9),
-      Error,
-      "unexpected EOF",
+    // Asking for more than the file holds returns what there is.
+    assertEquals(
+      await blobs.getRange("small.bin", 2, 9),
+      new Uint8Array([3, 4]),
     );
+    assertEquals(await blobs.getRange("small.bin", 9, 4), new Uint8Array(0));
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
 });
 
-Deno.test("parseArtefacts rejects artefacts from a different pipeline version", async () => {
+Deno.test("the tables refuse artefacts from a different pipeline version", async () => {
   const data = await testData();
   const files = new Map(data.files);
   const manifest = JSON.parse(
@@ -136,19 +129,13 @@ Deno.test("parseArtefacts rejects artefacts from a different pipeline version", 
     pipelineVersion: manifest.pipelineVersion + 1,
   };
   files.set(ARTEFACT_FILES.manifest, encoder.encode(JSON.stringify(tampered)));
-  assertThrowsVersion(() => parseArtefacts(files));
+  // Every table waits on the manifest's check, the catalogue included.
+  await assertRejects(
+    () => loadTables(memoryBlobs(() => files)).catalogue(),
+    Error,
+    "pipeline",
+  );
 });
-
-const assertThrowsVersion = (fn: () => unknown): void => {
-  try {
-    fn();
-  } catch (error) {
-    assert(error instanceof Error);
-    assert(error.message.includes("pipeline"));
-    return;
-  }
-  throw new Error("expected a pipeline-version mismatch to throw");
-};
 
 Deno.test("writeArtefacts refuses to clobber a non-artefacts directory", async () => {
   const data = await testData();
@@ -170,7 +157,7 @@ Deno.test("an artefacts directory is replaced in place", async () => {
     await denoIo.writeArtefacts(dir, data.files);
     // a second write (the dir now has a manifest) is allowed and succeeds
     await denoIo.writeArtefacts(dir, data.files);
-    assert((await denoIo.readManifest(dir)) !== null);
+    assert((await fsBlobs(dir).getText(ARTEFACT_FILES.manifest)) !== null);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

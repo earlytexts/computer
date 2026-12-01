@@ -17,7 +17,8 @@
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { artefactsDir, corpusDir } from "./config.ts";
-import { denoIo, openComputer } from "./core/mod.ts";
+import { openComputer } from "./core/mod.ts";
+import { denoIo } from "./core/io.ts";
 import { createMcpServer } from "./mcp.ts";
 
 // Startup logs go to stderr; stdout carries the MCP protocol.

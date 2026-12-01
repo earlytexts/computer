@@ -486,10 +486,10 @@ const paginate = <T>(
   pages: Math.max(1, Math.ceil(items.length / perPage)),
 });
 
-export const frequencyResponse = (
+export const frequencyResponse = async (
   artefacts: ServeArtefacts,
   params: FrequencyParams,
-): FrequencyResponse => {
+): Promise<FrequencyResponse> => {
   const q = params.q.trim();
   const filter = editionFilter(params);
   const groupBy = params.groupBy ?? "work";
@@ -499,7 +499,7 @@ export const frequencyResponse = (
     resolved: false, // frequency counts wide (recall over every reading)
   };
   const version: Version = parseVersion(params.version);
-  const hits = q === "" ? [] : search(
+  const hits = q === "" ? [] : await search(
     artefacts,
     q,
     { author: params.author, work: params.work, edition: filter },
@@ -646,10 +646,10 @@ const per1000 = (count: number, tokens: number): number =>
  * `keyness` scores the difference. With no author there is no target, so the
  * result is empty (as an empty query is for the search family).
  */
-export const keywordsResponse = (
+export const keywordsResponse = async (
   artefacts: ServeArtefacts,
   params: KeywordsParams,
-): KeywordsResponse => {
+): Promise<KeywordsResponse> => {
   const mode = parseMode(params.by);
   const version = parseVersion(params.version);
   const minCount = clamp(params.min, DEFAULT_MIN_COUNT);
@@ -689,7 +689,12 @@ export const keywordsResponse = (
   );
   const scope = labelUnits(units.edition, editionClass);
 
-  const result = keyness(artefacts, scope, { mode, version, minCount, limit });
+  const result = await keyness(artefacts, scope, {
+    mode,
+    version,
+    minCount,
+    limit,
+  });
   return {
     by: mode,
     version,
@@ -767,7 +772,7 @@ export const collocationsResponse = async (
   }
   if (nodeSurfaces.size === 0) return empty;
 
-  const { manifest, units, postings } = artefacts;
+  const { manifest, units } = artefacts;
   // Classify each edition once (in scope / out), then label its units. The
   // scope resolves by the same rule as search/keywords (scopeEditions):
   // canonical editions by default, or the named edition slug ("all" for every
@@ -785,13 +790,11 @@ export const collocationsResponse = async (
   // The in-scope units that contain the node word — the only ones whose token
   // streams must be read (windows never reach beyond a unit).
   const nodeUnitIndices = new Set<number>();
-  for (const id of nodeSurfaces) {
-    for (
-      let i = postings.offsets[id] * 2;
-      i < postings.offsets[id + 1] * 2;
-      i += 2
-    ) {
-      const unit = postings.pairs[i];
+  for (
+    const { pairs } of await artefacts.postings.surfaces([...nodeSurfaces])
+  ) {
+    for (let i = 0; i < pairs.length; i += 2) {
+      const unit = pairs[i];
       if (scope[unit] === IN_SCOPE) nodeUnitIndices.add(unit);
     }
   }
@@ -802,7 +805,7 @@ export const collocationsResponse = async (
     }),
   );
 
-  const result = collocations(artefacts, scope, nodeSurfaces, nodeUnits, {
+  const result = await collocations(artefacts, scope, nodeSurfaces, nodeUnits, {
     mode,
     window,
     minCount,
@@ -1207,7 +1210,7 @@ export const searchResponse = async (
   const version: Version = parseVersion(params.version);
   const page = clamp(params.page, 1);
   const perPage = clamp(params.perPage, 20, MAX_PER_PAGE);
-  const hits = q === "" ? [] : search(
+  const hits = q === "" ? [] : await search(
     artefacts,
     q,
     {
@@ -1273,7 +1276,7 @@ export const concordanceResponse = async (
   const page = clamp(params.page, 1);
   const perPage = clamp(params.perPage, 20, MAX_PER_PAGE);
   const phraseLen = Math.max(1, parseQuery(artefacts, q).length);
-  const hits = q === "" ? [] : search(
+  const hits = q === "" ? [] : await search(
     artefacts,
     q,
     {
@@ -1285,41 +1288,36 @@ export const concordanceResponse = async (
     version,
   );
 
-  // Carry the sort keys and corpus position alongside each line, then strip
-  // them off after ordering and paginating.
-  type Built = ConcordanceLine & {
-    unitIndex: number;
-    start: number;
-    leftWords: string[];
-    rightWords: string[];
-  };
-  const built: Built[] = [];
-  for (const hit of hits) {
-    const block = await store.unitBlock(hit.unitIndex);
-    // One tokenizer end to end: markit's tokens index the same extracted text
-    // the build recorded positions against.
-    const text = extractText(block, { version }).text;
-    const tokens = tokenize(block, { version });
-    const cite = citation(artefacts, hit.unitIndex);
-    for (const start of occurrences(hit.positions, phraseLen)) {
-      const parts = lineParts(text, tokens, start, phraseLen, window);
-      built.push({
-        ...cite,
-        left: parts.left,
-        keyword: parts.keyword,
-        right: parts.right,
-        leftTruncated: parts.leftTruncated,
-        rightTruncated: parts.rightTruncated,
-        unitIndex: hit.unitIndex,
-        start,
-        leftWords: parts.leftWords,
-        rightWords: parts.rightWords,
-      });
-    }
-  }
-
-  built.sort(compareLines(sort));
-  const { items: pageBuilt, pages } = paginate(built, page, perPage);
+  // Every occurrence's corpus position, known from the postings alone.
+  const all = hits.flatMap((hit) =>
+    occurrences(hit.positions, phraseLen).map((start) => ({
+      unitIndex: hit.unitIndex,
+      start,
+    }))
+  );
+  // Position order needs no text, so only the page's blocks are read (a common
+  // word has tens of thousands of hits). Ordering by the context words needs
+  // every line's text first, so those sorts read every matched block.
+  const { items: pageBuilt, pages } = sort === "position"
+    ? await paginateThenRead(
+      all,
+      page,
+      perPage,
+      (units) =>
+        concordanceLines(store, artefacts, units, version, phraseLen, window),
+    )
+    : paginate(
+      (await concordanceLines(
+        store,
+        artefacts,
+        all,
+        version,
+        phraseLen,
+        window,
+      )).sort(compareLines(sort)),
+      page,
+      perPage,
+    );
   const lines = pageBuilt.map(
     ({ unitIndex: _u, start: _s, leftWords: _l, rightWords: _r, ...line }) =>
       line,
@@ -1331,9 +1329,77 @@ export const concordanceResponse = async (
     match: options.match,
     caseSensitive: options.caseSensitive,
     version,
-    total: built.length,
+    total: all.length,
     page,
     pages,
     lines,
   };
+};
+
+/** A concordance line carrying its sort keys and corpus position, which are
+ * stripped off after ordering and paginating. */
+type BuiltLine = ConcordanceLine & {
+  unitIndex: number;
+  start: number;
+  leftWords: string[];
+  rightWords: string[];
+};
+
+/** Paginate occurrences in position order, then build only the page's lines. */
+const paginateThenRead = async (
+  all: { unitIndex: number; start: number }[],
+  page: number,
+  perPage: number,
+  build: (
+    wanted: { unitIndex: number; start: number }[],
+  ) => Promise<BuiltLine[]>,
+): Promise<{ items: BuiltLine[]; pages: number }> => {
+  all.sort((a, b) => a.unitIndex - b.unitIndex || a.start - b.start);
+  const { items, pages } = paginate(all, page, perPage);
+  return { items: await build(items), pages };
+};
+
+/**
+ * Build the concordance line for each occurrence, reading each unit's block
+ * once (occurrences of one unit are adjacent). Reads run one unit at a time,
+ * so a long list never opens thousands of reads at once.
+ */
+const concordanceLines = async (
+  store: BlockStore,
+  artefacts: ServeArtefacts,
+  wanted: { unitIndex: number; start: number }[],
+  version: "edited" | "original",
+  phraseLen: number,
+  window: number,
+): Promise<BuiltLine[]> => {
+  const built: BuiltLine[] = [];
+  let unit:
+    | { index: number; text: string; tokens: ReturnType<typeof tokenize> }
+    | undefined;
+  for (const { unitIndex, start } of wanted) {
+    if (unit?.index !== unitIndex) {
+      const block = await store.unitBlock(unitIndex);
+      // One tokenizer end to end: markit's tokens index the same extracted
+      // text the build recorded positions against.
+      unit = {
+        index: unitIndex,
+        text: extractText(block, { version }).text,
+        tokens: tokenize(block, { version }),
+      };
+    }
+    const parts = lineParts(unit.text, unit.tokens, start, phraseLen, window);
+    built.push({
+      ...citation(artefacts, unitIndex),
+      left: parts.left,
+      keyword: parts.keyword,
+      right: parts.right,
+      leftTruncated: parts.leftTruncated,
+      rightTruncated: parts.rightTruncated,
+      unitIndex,
+      start,
+      leftWords: parts.leftWords,
+      rightWords: parts.rightWords,
+    });
+  }
+  return built;
 };

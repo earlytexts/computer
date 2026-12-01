@@ -1,0 +1,130 @@
+/**
+ * Cloudflare Workers entry point: the same REST + MCP routes as main.ts, served
+ * from a build's artefacts in R2 rather than from disk.
+ *
+ * Per isolate, the first request builds the `Computer` (reading nothing yet;
+ * every table loads on first use and stays for the isolate's life) over the R2
+ * binding, prefixed with the deploy's BUILD_ID and fronted by the data centre's
+ * Cache API. The whole postings index is never read here — a Worker has 128 MB
+ * — so keywords and collocations answer 503 (see serve/tables.ts).
+ *
+ * Successful GET responses are cached whole, keyed by URL and BUILD_ID: a
+ * build's answers never change, so they are kept at the edge for a day while
+ * clients still see the usual short max-age. Rate limiting is the Workers
+ * rate-limiting binding, keyed by `cf-connecting-ip` (see server.ts).
+ *
+ * The Cache API has no effect on `*.workers.dev`; it starts working once the
+ * Worker is on a custom domain.
+ */
+
+import { cachedBlobs, type CacheLike, r2Blobs } from "./core/blobs.ts";
+import { serveComputer } from "./core/mod.ts";
+import { type WorkerEnv, workerOptions } from "./config.ts";
+import { createHandler } from "./server.ts";
+
+/** The slice of the Workers execution context the entry point uses. */
+export type WorkerContext = {
+  waitUntil: (promise: Promise<unknown>) => void;
+};
+
+export type Worker = {
+  fetch: (
+    req: Request,
+    env: WorkerEnv,
+    ctx: WorkerContext,
+  ) => Promise<Response>;
+};
+
+/**
+ * A Worker over the cache `openCache` opens (the real one opens a named Cache
+ * API cache; tests pass an in-memory one).
+ */
+export const createWorker = (openCache: () => Promise<CacheLike>): Worker => {
+  const cache = lazyCache(openCache);
+  let current: Instance | undefined;
+  const instance = (env: WorkerEnv): Instance => {
+    const { buildId, prefix } = workerOptions(env);
+    if (current?.buildId !== buildId) {
+      current = { buildId, handle: handlerFor(env, prefix, buildId, cache) };
+    }
+    return current;
+  };
+  return {
+    fetch: async (req, env, ctx) => {
+      const { buildId, handle } = instance(env);
+      if (req.method !== "GET") return handle(req);
+      const key = responseKey(req.url, buildId);
+      const hit = await cache.match(key);
+      if (hit !== undefined) return fromCache(hit);
+      const response = await handle(req);
+      if (response.status === 200) {
+        ctx.waitUntil(cache.put(key, toCache(response)).catch(() => {}));
+      }
+      return response;
+    },
+  };
+};
+
+type Instance = {
+  buildId: string;
+  handle: (req: Request) => Promise<Response>;
+};
+
+/** The request handler for one build: the computer over cached R2 reads. */
+const handlerFor = (
+  env: WorkerEnv,
+  prefix: string,
+  buildId: string,
+  cache: CacheLike,
+): (req: Request) => Promise<Response> => {
+  const blobs = cachedBlobs(r2Blobs(env.ARTEFACTS, prefix), cache, buildId);
+  const computer = serveComputer(blobs, { wholeIndex: false });
+  const limiter = env.RATE_LIMITER;
+  return createHandler({
+    computer,
+    limit: limiter === undefined
+      ? undefined
+      : async (key) => (await limiter.limit({ key })).success,
+  });
+};
+
+/** A CacheLike that opens the real cache on first use. */
+const lazyCache = (open: () => Promise<CacheLike>): CacheLike => {
+  let opened: Promise<CacheLike> | undefined;
+  const cache = () => opened ??= open();
+  return {
+    match: async (request) => (await cache()).match(request),
+    put: async (request, response) => (await cache()).put(request, response),
+  };
+};
+
+/** The cache key for a whole response: its URL, namespaced by build. */
+const responseKey = (url: string, buildId: string): Request => {
+  const keyed = new URL(url);
+  keyed.searchParams.set("__build", buildId);
+  return new Request(keyed);
+};
+
+const EDGE_TTL = "public, max-age=86400";
+const CLIENT_CACHE_CONTROL = "x-client-cache-control";
+
+/** The copy kept at the edge: a day's TTL, remembering the client's header. */
+const toCache = (response: Response): Response => {
+  const copy = response.clone();
+  const headers = new Headers(copy.headers);
+  headers.set(CLIENT_CACHE_CONTROL, headers.get("cache-control") ?? "");
+  headers.set("cache-control", EDGE_TTL);
+  return new Response(copy.body, { status: copy.status, headers });
+};
+
+/** A cached response as the client should see it: its original cache-control. */
+const fromCache = (hit: Response): Response => {
+  const headers = new Headers(hit.headers);
+  headers.set("cache-control", headers.get(CLIENT_CACHE_CONTROL) ?? "");
+  headers.delete(CLIENT_CACHE_CONTROL);
+  return new Response(hit.body, { status: hit.status, headers });
+};
+
+// Last, not first: the default export runs createWorker at module evaluation,
+// so every helper above must already be initialised.
+export default createWorker(() => caches.open("computer"));

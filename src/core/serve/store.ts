@@ -1,12 +1,12 @@
 /**
- * Serve-time block access and catalogue lookups. The in-memory tables are parsed
- * by artefacts.ts (parseArtefacts); this module reads block content lazily
- * through an injected BlockReader and resolves catalogue slugs to entries.
+ * Serve-time block access and catalogue lookups. The tables are read by
+ * tables.ts; this module reads block content, token streams, and the vector
+ * artefacts lazily through the injected Blobs port, and resolves catalogue
+ * slugs to entries.
  *
  * Block content is fetched lazily: a single search hit by byte range
  * (BlockStore.unitBlock), and the text/compare routes a whole edition at a time
- * under a small LRU (block/blocks). The text blobs and token streams are never
- * loaded — they exist for future corpus analysis and for rebuilding the index.
+ * under a small LRU (block/blocks).
  */
 
 import type { Block } from "@earlytexts/markit";
@@ -20,40 +20,20 @@ import {
   type EditionEntry,
   parseDtm,
   parseTopics,
-  type ServeArtefacts,
+  type ReadingTables,
   type Topics,
   TOPICS_BIN,
   TOPICS_JSON,
   type WorkEntry,
 } from "../artefacts.ts";
-
-/* ------------------------------- reader ------------------------------ */
-
-/**
- * The one filesystem capability the serve side needs after boot: read an
- * edition's blocks.jsonl (paths are relative to the artefacts root; the reader
- * owns the root). The io adapter supplies the Deno-backed implementation; tests
- * supply an in-memory one.
- */
-export type BlockReader = {
-  /** The whole file as text, or null when the edition has no blocks (a stub). */
-  readText: (relPath: string) => Promise<string | null>;
-  /** `length` bytes at `offset` (a single block's line, for search hits). */
-  readRange: (
-    relPath: string,
-    offset: number,
-    length: number,
-  ) => Promise<Uint8Array>;
-  /** A whole binary file (the edition's tokens.bin), or null when absent. */
-  readBytes: (relPath: string) => Promise<Uint8Array | null>;
-};
+import type { Blobs } from "../blobs.ts";
 
 /* --------------------------- block store ----------------------------- */
 
 /** Read and parse a whole edition's blocks, keyed by unit index. */
 const readEditionBlocks = async (
-  artefacts: ServeArtefacts,
-  reader: BlockReader,
+  artefacts: ReadingTables,
+  blobs: Blobs,
   editionIndex: number,
 ): Promise<Map<number, Block>> => {
   const blocks = new Map<number, Block>();
@@ -61,7 +41,7 @@ const readEditionBlocks = async (
   // readEditionBlocks only runs for an edition that owns units, which always has
   // an editionUnits entry.
   const unitIndices = artefacts.editionUnits[editionIndex]!;
-  const text = await reader.readText(`${editionDir(ref)}/blocks.jsonl`);
+  const text = await blobs.getText(`${editionDir(ref)}/blocks.jsonl`);
   if (text === null) return blocks; // a stub edition has no blocks file
   let line = 0;
   for (const json of text.split("\n")) {
@@ -90,8 +70,8 @@ export type BlockStore = {
 };
 
 export const createBlockStore = (
-  artefacts: ServeArtefacts,
-  reader: BlockReader,
+  artefacts: ReadingTables,
+  blobs: Blobs,
   maxEditions = 8,
 ): BlockStore => {
   const cache = new Map<number, Promise<Map<number, Block>>>();
@@ -102,7 +82,7 @@ export const createBlockStore = (
       cache.set(editionIndex, cached);
       return cached;
     }
-    const loading = readEditionBlocks(artefacts, reader, editionIndex);
+    const loading = readEditionBlocks(artefacts, blobs, editionIndex);
     cache.set(editionIndex, loading);
     while (cache.size > maxEditions) {
       cache.delete(cache.keys().next().value!);
@@ -117,12 +97,13 @@ export const createBlockStore = (
   };
   const unitBlock = async (unitIndex: number): Promise<Block> => {
     const ref = artefacts.manifest.editions[artefacts.units.edition[unitIndex]];
-    const bytes = await reader.readRange(
+    // A unit's edition always has a blocks file (a stub edition has no units).
+    const bytes = await blobs.getRange(
       `${editionDir(ref)}/blocks.jsonl`,
       artefacts.units.byteOffset[unitIndex],
       artefacts.units.byteLength[unitIndex],
     );
-    return JSON.parse(new TextDecoder().decode(bytes)) as Block;
+    return JSON.parse(new TextDecoder().decode(bytes!)) as Block;
   };
   return {
     block,
@@ -150,8 +131,8 @@ export type TokenStore = {
 };
 
 export const createTokenStore = (
-  artefacts: ServeArtefacts,
-  reader: BlockReader,
+  artefacts: ReadingTables,
+  blobs: Blobs,
   maxEditions = 8,
 ): TokenStore => {
   // First token (pair) index of every unit within its edition's stream.
@@ -173,7 +154,7 @@ export const createTokenStore = (
       return cached;
     }
     const ref = artefacts.manifest.editions[editionIndex];
-    const loading = reader.readBytes(`${editionDir(ref)}/tokens.bin`).then(
+    const loading = blobs.get(`${editionDir(ref)}/tokens.bin`).then(
       (bytes) =>
         bytes === null
           ? new Uint32Array(0)
@@ -202,9 +183,8 @@ export const createTokenStore = (
 /* ---------------------------- DTM store ------------------------------ */
 
 /**
- * Reads the document-term matrix for the similarity route. Unlike the tables in
- * ServeArtefacts (loaded at boot by parseArtefacts), the DTM sits on disk and is
- * read on first use, exactly as tokens.bin is — it is large and only the vector
+ * Reads the document-term matrix for the similarity route. Like the tables in
+ * tables.ts, the DTM is read on first use, exactly as tokens.bin is — it is large and only the vector
  * routes need it. The whole matrix is parsed once (via parseDtm) and cached for
  * the process: it is read-only and shared by every request, so there is nothing
  * to evict.
@@ -214,12 +194,12 @@ export type DtmStore = {
   matrix: () => Promise<Dtm>;
 };
 
-export const createDtmStore = (reader: BlockReader): DtmStore => {
+export const createDtmStore = (blobs: Blobs): DtmStore => {
   let cached: Promise<Dtm> | undefined;
   const load = async (): Promise<Dtm> => {
     const [json, bin] = await Promise.all([
-      reader.readBytes(DTM_JSON),
-      reader.readBytes(DTM_BIN),
+      blobs.get(DTM_JSON),
+      blobs.get(DTM_BIN),
     ]);
     if (json === null || bin === null) {
       throw new Error("DTM artefact is missing (rebuild the artefacts)");
@@ -242,12 +222,12 @@ export type TopicsStore = {
   model: () => Promise<Topics>;
 };
 
-export const createTopicsStore = (reader: BlockReader): TopicsStore => {
+export const createTopicsStore = (blobs: Blobs): TopicsStore => {
   let cached: Promise<Topics> | undefined;
   const load = async (): Promise<Topics> => {
     const [json, bin] = await Promise.all([
-      reader.readBytes(TOPICS_JSON),
-      reader.readBytes(TOPICS_BIN),
+      blobs.get(TOPICS_JSON),
+      blobs.get(TOPICS_BIN),
     ]);
     if (json === null || bin === null) {
       throw new Error(

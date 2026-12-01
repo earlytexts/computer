@@ -41,7 +41,8 @@ Two consequences worth stating, because they are what the interface buys:
 
 ```
 src/
-├── main.ts       # HTTP entry point
+├── main.ts       # HTTP entry point (local: Deno.serve over the disk)
+├── worker.ts     # HTTP entry point (Cloudflare Workers: over R2)
 ├── stdio.ts      # MCP-over-stdio entry point
 ├── build.ts      # artefact-build CLI
 ├── config.ts     # environment → settings
@@ -74,9 +75,14 @@ logic of their own.
   cache on disk.
 - [src/main.ts](src/main.ts) — HTTP: `openComputer`, then serve the REST + MCP
   routes.
+- [src/worker.ts](src/worker.ts) — HTTP on Cloudflare Workers: `serveComputer`
+  over the R2 binding (the deploy's `BUILD_ID` prefix, fronted by the Cache
+  API), the same `createHandler`, whole GET responses cached per build, and the
+  rate-limiting binding in place of the in-process bucket.
 - [src/stdio.ts](src/stdio.ts) — the same corpus tools over MCP on stdio.
 - [src/config.ts](src/config.ts) — environment → settings (corpus/artefacts
-  dirs, port, rate limit); the core itself takes explicit paths.
+  dirs, port, rate limit), and the Worker's bindings → its settings; the core
+  itself takes explicit paths.
 - [src/types.ts](src/types.ts) + [src/client.ts](src/client.ts) — the public
   contract: the response types and the `Computer` interface (types.ts), and the
   typed HTTP client other repos import from JSR (client.ts).
@@ -130,32 +136,41 @@ core.
 
 ## The core
 
-- **`mod.ts`** — the front door: `openComputer(io, paths)` loads the artefacts
-  (rebuilding from the corpus first if stale), wires the lazy block, token, DTM,
-  and topic stores, and returns a `Computer`. The artefact format never escapes
-  this seam.
-- **`io.ts`** — the swappable reader: the only module that touches the
-  filesystem. It implements the `Io` adapter (corpus scan, artefact read/write,
-  the lazy block reader) backed by Deno; everything below it is pure or reaches
-  the disk through an injected port. Tests pass an in-memory `Io` over a dummy
-  corpus.
+- **`mod.ts`** — the front door, two ways in. `serveComputer(blobs)` is the
+  serve path: a `Computer` over artefacts read through the `Blobs` port,
+  trusting the build and never rebuilding (all a Worker runs).
+  `openComputer(io, paths)` is the local path: rebuild the artefacts if stale,
+  then `serveComputer` over the disk. The artefact format never escapes this
+  seam, and the module imports no filesystem code.
+- **`blobs.ts`** — the serve side's one storage port, read-only: `get`,
+  `getText`, `getRange` by key, absent → null. In-memory (tests), R2 (the
+  Worker, under a build prefix), and a Cache API layer over either; the
+  filesystem implementation lives in `io.ts`.
+- **`io.ts`** — the only module that touches the filesystem. The `Io` adapter is
+  the build side (read the compiled corpus, fingerprint it, write the artefacts)
+  plus `blobs(dir)`, the `Blobs` over an artefacts directory (`fsBlobs`, through
+  `node:fs/promises`). Tests pass an in-memory `Io` over a dummy corpus.
 - **`pipeline.ts`** — the two phase transitions over an `Io`:
-  `buildArtefactsToDisk` (corpus → artefacts on disk) and `loadForServing`
-  (ensure-fresh, rebuilding if stale, then load into memory).
+  `buildArtefactsToDisk` (corpus → artefacts on disk) and `ensureArtefacts`
+  (rebuild if stale, then report the manifest).
 - **`artefacts.ts`** — the artefact-format authority: the types, version
-  constants, freshness check, and the `serializeArtefacts`/`parseArtefacts`
-  codec the build and serve sides share. It does no I/O of its own and imports
-  neither side.
+  constants, freshness check, `serializeArtefacts`, and the parsers the serve
+  side reads each table with (including the byte layout of the postings files,
+  `postingsRanges`). It does no I/O of its own and imports neither side.
 - **`build/`** — corpus → in-memory artefacts. `catalogue.ts` (scan the corpus
   through an injected `CorpusFs`, compile Markit, resolve `children` references
   and cascade metadata — how composite works like ETSS/FD/HE share text) and
   `builder.ts` (fold the corpus into the tables).
-- **`serve/`** — artefacts → API responses. `store.ts` (lazy block,
-  token-stream, DTM, and topic-model reads — the block-store and token-store
-  LRUs and byte-range reads and the cached document-term matrix and topic model,
-  over an injected `BlockReader` — and catalogue lookups), `api.ts` (pure
-  response builders), and `localComputer.ts` (the in-process `Computer`,
-  resolving slugs and the canonical default over the api builders).
+- **`serve/`** — artefacts → API responses. `tables.ts` (the tables, each read
+  on first use and kept: the catalogue for the catalogue route, the manifest and
+  units for the reading routes, plus the vocabulary and the postings for search
+  and the statistics; the primary postings are read by byte range per surface,
+  never whole except for the corpus-wide tallies, which a deployment can turn
+  off), `store.ts` (lazy block, token-stream, DTM, and topic-model reads — the
+  block-store and token-store LRUs and byte-range reads and the cached
+  document-term matrix and topic model, over `Blobs` — and catalogue lookups),
+  `api.ts` (pure response builders), and `localComputer.ts` (the in-process
+  `Computer`, awaiting only the tables each method needs).
 
 ## The text engine
 
@@ -193,10 +208,11 @@ Imports run strictly downward:
 entry points → server.ts / mcp.ts → core/mod.ts → {build, serve} → text/mod.ts → artefacts.ts / types.ts
 ```
 
-The filesystem is the one inversion: `io.ts` is the sole I/O module, and
-`build/` and `serve/` reach the disk only through the `CorpusFs` and
-`BlockReader` ports they define, which `io.ts` implements — so the rest of the
-tree is pure and testable with in-memory fakes.
+Storage is the one inversion: `build/` reaches the corpus only through the
+`CatalogueReader` port, and `serve/` reads the artefacts only through `Blobs`.
+`io.ts` implements both over the filesystem, `blobs.ts` over memory and R2, so
+the rest of the tree is pure and testable with in-memory fakes. `worker.ts`
+imports neither `io.ts` nor anything else that needs Deno or node compat.
 
 ## The artefacts
 
@@ -265,18 +281,24 @@ corpus fingerprint too, so a register-only edit rebuilds the artefacts.
 
 ### Freshness at boot
 
-On boot the server checks the artefacts against the corpus (pipeline version +
-file count + latest mtime) and rebuilds them itself if they are stale or
-missing, so running the artefact build ahead of boot is an optimisation, not a
-requirement (the catalogue under `$CORPUS_DIR` must already exist, though). The
-corpus is compiled into memory only to (re)build the artefacts; once they are
-fresh the server runs entirely from them and boots in well under a second.
+Locally, on boot the server checks the artefacts against the corpus (pipeline
+version + content hash of the compiled catalogue and dictionary) and rebuilds
+them itself if they are stale or missing, so running the artefact build ahead of
+boot is an optimisation, not a requirement (the catalogue under `$CORPUS_DIR`
+must already exist, though). The corpus is compiled into memory only to
+(re)build the artefacts; once they are fresh the server runs entirely from them.
+The Worker never checks or rebuilds: CI builds, uploads, and only then deploys.
 
-Every route is answered from the artefacts: search from the inverted index and
-units (~50MB heap, ms-fast), the text/compare routes from `catalogue.json` plus
-block content read lazily from each edition's `blocks.jsonl` under a small LRU,
-and collocations from the per-edition `tokens.bin` read lazily under its own
-LRU.
+Every route is answered from the artefacts, and nothing is read until a route
+needs it (serve/tables.ts): the catalogue route reads `catalogue.json`; the
+text/compare routes add the manifest and units, plus block content read lazily
+from each edition's `blocks.jsonl` under a small LRU; search and the statistics
+add the vocabulary and the postings header, then read each query surface's
+postings by byte range; collocations reads the per-edition `tokens.bin` lazily
+under its own LRU. Keywords and the collocation totals tally every posting, so
+they read the whole index (about 80 MB), which the Worker cannot hold; there
+they answer 503 until the count tables (Phase 3a of the Cloudflare plan) replace
+the scan.
 
 The index is keyed by surface form and queries are expanded through the
 vocabulary, so the exact/spelling/form layers share one index. Search ranks hits
@@ -306,19 +328,26 @@ directory).
   (`catalogue`, `edition`, `section`, `compare`, `search`, `frequency`,
   `concordance`), each driving the shared in-memory `Computer`. This is where
   match levels, scoping, pagination, grouping, version handling, highlighting,
-  diffs, navigation and not-found are all pinned. `cache_test.ts` is the one
-  test that knows the artefact cache exists — it pins the two properties the
-  rest rely on being invisible: the codec round-trips, and a stale corpus is
-  rebuilt while a fresh one is not.
+  diffs, navigation and not-found are all pinned. `cache_test.ts` knows the
+  artefact cache exists — it pins the two properties the rest rely on being
+  invisible: the codec round-trips, and a stale corpus is rebuilt while a fresh
+  one is not. `tables_test.ts` pins the serve path's laziness, the range-read
+  postings (identical answers), the 503 for the tallies without the whole index,
+  and missing-table reporting; `store_test.ts` the stores' LRUs.
 - **`tests/wiring/`** — thin tests that the servers translate to and from the
   `Computer` correctly, not the corpus behaviour. `http_test.ts` (createHandler:
   routing, query parsing, status codes, headers, the rate limiter with an
   injected clock, the `/mcp` mount) and `mcp_test.ts` (createMcpServer through a
   real client: tool definitions, argument mapping, dispatch, error wrapping, and
   rendering).
-- **`tests/io_test.ts`** — the real Deno disk adapter (serialize → write → read
-  → parse, byte-range block reads, the freshness/replace guards) against a temp
-  directory. **`tests/config_test.ts`** — environment → settings.
+- **`tests/io_test.ts`** — the real disk adapter (serialize → write → read →
+  parse, byte-range block and postings reads, the freshness/replace guards)
+  against a temp directory. **`tests/blobs_test.ts`** — the in-memory, R2, and
+  Cache API `Blobs` (R2 and the cache faked structurally).
+  **`tests/worker_test.ts`** — the Worker entry in-process with its bindings
+  faked: the build prefix, response caching per build, the 503s, the
+  rate-limiting binding. `wrangler dev` covers the real runtime.
+  **`tests/config_test.ts`** — environment → settings.
 - **`tests/e2e/`** — one spawned-process test per entry point. Each materializes
   the in-memory corpus to a temp directory, then runs `build.ts` / `main.ts`
   (driven through the typed client plus the `/mcp` mount) / `stdio.ts` (driven

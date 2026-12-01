@@ -1,0 +1,99 @@
+name: "Deploy"
+
+# Build the artefacts from computer main + corpus main, upload them to R2 as a
+# new build, and deploy the Worker serving that build. The Worker and its
+# artefacts always come from the same computer commit; rolling back means
+# redeploying an earlier build ID (see README, "Running on Workers").
+#
+# Secrets: CLOUDFLARE_API_TOKEN (Workers deploy), CLOUDFLARE_ACCOUNT_ID,
+# R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY (an R2 API token's S3 credentials,
+# with write access to the earlytexts-computer bucket).
+
+on:
+  # After the tests pass on computer main.
+  workflow_run:
+    workflows: ["Test"]
+    types: ["completed"]
+    branches: ["main"]
+  # After the corpus tests pass on corpus main (sent by the corpus repo's CI).
+  repository_dispatch:
+    types: ["corpus-updated"]
+  workflow_dispatch:
+
+concurrency:
+  group: "deploy"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: "ubuntu-latest"
+
+    permissions:
+      contents: "read"
+
+    env:
+      CORPUS_DIR: "${{ github.workspace }}/corpus"
+      ARTEFACTS_DIR: "${{ github.workspace }}/computer/artefacts"
+      BUCKET: "earlytexts-computer"
+
+    steps:
+      - name: "Clone computer"
+        uses: "actions/checkout@v6"
+        with:
+          path: "computer"
+          ref: "${{ github.event.workflow_run.head_sha || 'main' }}"
+
+      - name: "Clone corpus"
+        uses: "actions/checkout@v6"
+        with:
+          repository: "earlytexts/corpus"
+          path: "corpus"
+          ref: "main"
+
+      - name: "Install Deno"
+        uses: "denoland/setup-deno@v2"
+        with:
+          deno-version: "v2.x"
+
+      - name: "Build the corpus catalogue and the artefacts"
+        working-directory: "computer"
+        run: "deno task build"
+
+      - name: "Name the build"
+        id: "build"
+        run: |
+          computer=$(git -C computer rev-parse --short=7 HEAD)
+          corpus=$(git -C corpus rev-parse --short=7 HEAD)
+          echo "id=$(date -u +%Y%m%dT%H%M%SZ)-${computer}-${corpus}" >> "$GITHUB_OUTPUT"
+
+      - name: "Upload the artefacts to R2"
+        env:
+          AWS_ACCESS_KEY_ID: "${{ secrets.R2_ACCESS_KEY_ID }}"
+          AWS_SECRET_ACCESS_KEY: "${{ secrets.R2_SECRET_ACCESS_KEY }}"
+          AWS_DEFAULT_REGION: "auto"
+          # R2 does not accept every checksum the newer AWS CLI sends by default.
+          AWS_REQUEST_CHECKSUM_CALCULATION: "when_required"
+          AWS_RESPONSE_CHECKSUM_VALIDATION: "when_required"
+        run: |
+          aws s3 cp "$ARTEFACTS_DIR" \
+            "s3://$BUCKET/builds/${{ steps.build.outputs.id }}/" \
+            --recursive --only-show-errors \
+            --endpoint-url "https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com"
+          echo "Uploaded $(find "$ARTEFACTS_DIR" -type f | wc -l) objects to builds/${{ steps.build.outputs.id }}/"
+
+      - name: "Install the Worker's packages"
+        working-directory: "computer"
+        run: "deno install"
+
+      - name: "Deploy the Worker"
+        working-directory: "computer"
+        env:
+          CLOUDFLARE_API_TOKEN: "${{ secrets.CLOUDFLARE_API_TOKEN }}"
+          CLOUDFLARE_ACCOUNT_ID: "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}"
+        run: |
+          npx --yes wrangler@4.169.1 deploy \
+            --var "BUILD_ID:${{ steps.build.outputs.id }}" \
+            --message "build ${{ steps.build.outputs.id }}"
