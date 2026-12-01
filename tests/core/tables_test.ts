@@ -59,6 +59,35 @@ Deno.test("a serve-only computer reads each table only when a route needs it", a
   assert(keys.has(ARTEFACT_FILES.postings));
 });
 
+Deno.test("the vector routes read the manifest and their own model, not the index", async () => {
+  // The analysis tables (catalogue, vocabulary, overlay, postings) cost a
+  // Worker most of a cold request's CPU; similarity and topics use none of
+  // them. Topics need only the manifest; similarity adds the unit table (for
+  // section titles).
+  const analysisOnly = [
+    ARTEFACT_FILES.catalogue,
+    ARTEFACT_FILES.vocab,
+    ARTEFACT_FILES.overlay,
+    ARTEFACT_FILES.postings,
+    ARTEFACT_FILES.postingsOriginal,
+  ];
+  const target = { author: "test", work: "tw" };
+
+  const topics = await recording();
+  const topicsComputer = serveComputer(topics.blobs);
+  assert((await topicsComputer.topics({})).k > 0);
+  assert((await topicsComputer.topicMix(target)).found);
+  assertEquals(topics.keys.has(ARTEFACT_FILES.manifest), true);
+  assertEquals(topics.keys.has(ARTEFACT_FILES.units), false);
+  for (const key of analysisOnly) assertEquals(topics.keys.has(key), false);
+
+  const similar = await recording();
+  const similarComputer = serveComputer(similar.blobs);
+  await similarComputer.similar({ ...target, level: "section", path: ["1"] });
+  assertEquals(similar.keys.has(ARTEFACT_FILES.units), true);
+  for (const key of analysisOnly) assertEquals(similar.keys.has(key), false);
+});
+
 Deno.test("without the whole index, search works and the corpus-wide tallies are unavailable", async () => {
   const { files } = await testData();
   const computer = serveComputer(memoryBlobs(() => files), {

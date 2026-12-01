@@ -3,8 +3,10 @@
  * the life of the instance (in a Worker, the isolate). Nothing is read until a
  * route asks for it, and each route asks only for what it needs:
  *
+ *   manifest()   manifest.json                     the topic routes
  *   catalogue()  catalogue.json                    the catalogue + slug lookups
- *   reading()    manifest + units                  the text and compare routes
+ *   reading()    manifest + units                  the text, compare and
+ *                                                  similarity routes
  *   analysis()   + catalogue, vocab, overlay, and  search and the statistics
  *                the postings header
  *
@@ -24,6 +26,7 @@ import {
   bucketSurfaces,
   type CatalogueArtefact,
   groupEditionUnits,
+  type Manifest,
   parseManifest,
   parsePostings,
   type Postings,
@@ -42,6 +45,8 @@ import type { Blobs } from "../blobs.ts";
 import { UnavailableError } from "../../types.ts";
 
 export type Tables = {
+  /** The edition list (its pipeline version checked). */
+  manifest: () => Promise<Manifest>;
   /** The metadata tree and per-edition skeletons. */
   catalogue: () => Promise<CatalogueArtefact>;
   /** The edition list and unit table (the reading routes). */
@@ -115,7 +120,7 @@ export const loadTables = (
     };
   });
 
-  return { catalogue, reading, analysis };
+  return { manifest, catalogue, reading, analysis };
 };
 
 /**

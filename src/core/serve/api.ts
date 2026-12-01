@@ -10,6 +10,8 @@ import type { Block } from "@earlytexts/markit";
 import type {
   CatalogueArtefact,
   EditionEntry,
+  Manifest,
+  ReadingTables,
   ServeArtefacts,
   SkeletonSection,
   WorkEntry,
@@ -853,7 +855,7 @@ const parseLevel = (
  * when the author/work/edition is absent. Shared by `similar` and `topicMix`.
  */
 const resolveTargetEdition = (
-  manifest: ServeArtefacts["manifest"],
+  manifest: Manifest,
   author: string,
   work: string,
   level: SimilarLevel,
@@ -902,7 +904,7 @@ const targetDocs = (
  */
 export const similarResponse = async (
   dtmStore: DtmStore,
-  artefacts: ServeArtefacts,
+  artefacts: ReadingTables,
   params: SimilarParams,
 ): Promise<SimilarResponse> => {
   const requestPath = params.path ?? [];
@@ -1050,11 +1052,10 @@ const wireTerms = (
  */
 export const topicsResponse = async (
   topicsStore: TopicsStore,
-  artefacts: ServeArtefacts,
+  manifest: Manifest,
   params: TopicsParams,
 ): Promise<TopicsResponse> => {
   const model = await topicsStore.model();
-  const { manifest } = artefacts;
   const nTerms = clamp(params.terms, DEFAULT_TOPIC_TERMS, MAX_TOPIC_TERMS);
   const nWorks = clamp(
     params.works,
@@ -1125,7 +1126,7 @@ export const topicsResponse = async (
  */
 export const topicMixResponse = async (
   topicsStore: TopicsStore,
-  artefacts: ServeArtefacts,
+  manifest: Manifest,
   params: TopicMixParams,
 ): Promise<TopicMixResponse> => {
   const requestPath = params.path ?? [];
@@ -1146,7 +1147,6 @@ export const topicMixResponse = async (
   };
   if (params.author === undefined || params.work === undefined) return notFound;
 
-  const { manifest } = artefacts;
   const target = resolveTargetEdition(
     manifest,
     params.author,

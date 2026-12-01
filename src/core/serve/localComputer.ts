@@ -160,11 +160,11 @@ export const localComputer = (tables: Tables, blobs: Blobs): Computer => {
     collocations: async (params) =>
       collocationsResponse(await tokens(), await tables.analysis(), params),
     similar: async (params) =>
-      similarResponse(dtm, await tables.analysis(), params),
+      similarResponse(dtm, await tables.reading(), params),
     topics: async (params) =>
-      topicsResponse(topics, await tables.analysis(), params),
+      topicsResponse(topics, await tables.manifest(), params),
     topicMix: async (params) =>
-      topicMixResponse(topics, await tables.analysis(), params),
+      topicMixResponse(topics, await tables.manifest(), params),
   };
 };
 

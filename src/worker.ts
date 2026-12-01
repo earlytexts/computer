@@ -13,8 +13,9 @@
  * clients still see the usual short max-age. Rate limiting is the Workers
  * rate-limiting binding, keyed by `cf-connecting-ip` (see server.ts).
  *
- * The Cache API has no effect on `*.workers.dev`; it starts working once the
- * Worker is on a custom domain.
+ * The cache is per data centre and works on `*.workers.dev` as well as a custom
+ * domain (each host has its own entries). It survives redeploys of the same
+ * BUILD_ID.
  */
 
 import { cachedBlobs, type CacheLike, r2Blobs } from "./core/blobs.ts";
