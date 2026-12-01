@@ -27,7 +27,7 @@ import {
   uint32s,
   type WorkEntry,
 } from "../artefacts.ts";
-import type { Blobs } from "../blobs.ts";
+import { type Blobs, required } from "../blobs.ts";
 import { once } from "./tables.ts";
 
 /* --------------------------- block store ----------------------------- */
@@ -227,14 +227,6 @@ export const createSimilarStore = (blobs: Blobs): SimilarStore => {
   };
 };
 
-/** Bytes (or text) that must exist: a missing artefact is a broken build. */
-const required = <T>(key: string, value: T | null): T => {
-  if (value === null) {
-    throw new Error(`artefact ${key} is missing (rebuild the artefacts)`);
-  }
-  return value;
-};
-
 /* --------------------------- topics store ---------------------------- */
 
 /**
@@ -278,3 +270,19 @@ export const findEditionEntry = (
   editionSlug: string,
 ): EditionEntry | undefined =>
   work.editions.find((e) => e.meta.slug === editionSlug);
+
+/**
+ * Every work keyed by its host path `<hostSlug>/<workSlug>` — a single author's
+ * slug, or a joint slug ("astell-norris") for a co-authored work. This is the
+ * one URL a work lives at; the co-authored work is reached only by its joint
+ * host, not under either author.
+ */
+export const indexHosts = (
+  catalogue: CatalogueArtefact,
+): Map<string, WorkEntry> => {
+  const byHost = new Map<string, WorkEntry>();
+  for (const a of catalogue.authors) {
+    for (const w of a.works) byHost.set(`${w.meta.hostSlug}/${w.meta.slug}`, w);
+  }
+  return byHost;
+};

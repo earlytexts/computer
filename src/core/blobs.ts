@@ -34,6 +34,14 @@ export type Blobs = {
   ) => Promise<Uint8Array | null>;
 };
 
+/** Bytes (or text) that must exist: a missing artefact is a broken build. */
+export const required = <T>(key: string, value: T | null): T => {
+  if (value === null) {
+    throw new Error(`artefact ${key} is missing (rebuild the artefacts)`);
+  }
+  return value;
+};
+
 const decoder = new TextDecoder();
 
 /** Derive getText from get, for implementations with no cheaper text path. */

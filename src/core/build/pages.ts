@@ -1,0 +1,146 @@
+/**
+ * Pre-render the reading pages (see pages.ts for the format). Runs after the
+ * artefacts are serialized, over those very files, through the serve side's
+ * own tables, block store and response builders — so a stored page is exactly
+ * what the live route would have answered, and there is one implementation of
+ * each response.
+ */
+
+import { type ArtefactFiles, PIPELINE_VERSION } from "../artefacts.ts";
+import { memoryBlobs } from "../blobs.ts";
+import {
+  CATALOGUE_PAGE,
+  gzip,
+  packKey,
+  pageKey,
+  type PageRoute,
+  type PageRoutes,
+  PAGES_JSON,
+  withVersion,
+} from "../pages.ts";
+import {
+  catalogueResponse,
+  editionResponse,
+  fullTextResponse,
+  sectionFullTextResponse,
+  sectionResponse,
+} from "../serve/api.ts";
+import {
+  type BlockStore,
+  createBlockStore,
+  findAuthorEntry,
+  indexHosts,
+} from "../serve/store.ts";
+import { loadTables } from "../serve/tables.ts";
+import type { EditionEntry, SkeletonSection, WorkEntry } from "../artefacts.ts";
+import type { AuthorMeta, Version } from "../../types.ts";
+
+const encoder = new TextEncoder();
+
+/** Render every reading page into `files`: the packs, the catalogue, the index. */
+export const buildPages = async (files: ArtefactFiles): Promise<void> => {
+  const blobs = memoryBlobs(() => files);
+  const tables = loadTables(blobs);
+  const catalogue = await tables.catalogue();
+  const store = createBlockStore(await tables.reading(), blobs);
+
+  files.set(
+    CATALOGUE_PAGE,
+    await gzip(encoder.encode(JSON.stringify(catalogueResponse(catalogue)))),
+  );
+  const routes: PageRoutes = { pipelineVersion: PIPELINE_VERSION, works: {} };
+  for (const [hostWork, work] of indexHosts(catalogue)) {
+    const authors = work.meta.authorSlugs.map(
+      (slug) => findAuthorEntry(catalogue, slug)!.meta,
+    );
+    const editions: Record<string, number> = {};
+    for (const edition of work.editions) {
+      const pages = await renderEdition(store, authors, work, edition);
+      const { bytes, indexLength } = pack(pages);
+      files.set(packKey(hostWork, edition.meta.slug), bytes);
+      editions[edition.meta.slug] = indexLength;
+    }
+    routes.works[hostWork] = { canonical: work.meta.canonicalSlug, editions };
+  }
+  files.set(PAGES_JSON, encoder.encode(JSON.stringify(routes)));
+};
+
+const OTHER_VERSIONS: Version[] = ["original", "both"];
+
+/**
+ * One edition's pages, keyed by page key: the edition and its full text, then
+ * each section and its full text, in the edited version and in each other
+ * version that the edited one cannot be relabelled into.
+ */
+const renderEdition = async (
+  store: BlockStore,
+  authors: AuthorMeta[],
+  work: WorkEntry,
+  edition: EditionEntry,
+): Promise<Map<string, Uint8Array>> => {
+  const pages = new Map<string, Uint8Array>();
+  const add = async (
+    route: PageRoute,
+    path: string[],
+    render: (version: Version) => Promise<unknown>,
+  ) => {
+    const edited = JSON.stringify(await render("edited"));
+    pages.set(pageKey(route, path, "edited"), await gzip(encode(edited)));
+    for (const version of OTHER_VERSIONS) {
+      const json = JSON.stringify(await render(version));
+      if (withVersion(edited, version) !== json) {
+        pages.set(pageKey(route, path, version), await gzip(encode(json)));
+      }
+    }
+  };
+  await add(
+    "edition",
+    [],
+    (v) => editionResponse(store, authors, work, edition, v),
+  );
+  await add(
+    "fullText",
+    [],
+    (v) => fullTextResponse(store, authors, work, edition, v),
+  );
+  for (const path of sectionPaths(edition.sections)) {
+    await add(
+      "section",
+      path,
+      (v) => sectionResponse(store, authors, work, edition, path, v),
+    );
+    await add(
+      "sectionFullText",
+      path,
+      (v) => sectionFullTextResponse(store, authors, work, edition, path, v),
+    );
+  }
+  return pages;
+};
+
+const encode = (text: string): Uint8Array => encoder.encode(text);
+
+/** Every section's path, depth-first. */
+const sectionPaths = (sections: SkeletonSection[]): string[][] =>
+  sections.flatMap((s) => [s.path, ...sectionPaths(s.children)]);
+
+/** A pack: its index (page key → [offset, length] after it), then the pages. */
+const pack = (
+  pages: Map<string, Uint8Array>,
+): { bytes: Uint8Array; indexLength: number } => {
+  const index: Record<string, [number, number]> = {};
+  let at = 0;
+  for (const [key, page] of pages) {
+    index[key] = [at, page.length];
+    at += page.length;
+  }
+  const head = encoder.encode(JSON.stringify(index));
+  const bytes = new Uint8Array(head.length + at);
+  bytes.set(head, 0);
+  let offset = head.length;
+  for (const page of pages.values()) {
+    bytes.set(page, offset);
+    offset += page.length;
+  }
+  return { bytes, indexLength: head.length };
+};

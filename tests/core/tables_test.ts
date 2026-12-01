@@ -1,7 +1,8 @@
 /**
- * The serve side's lazy tables (serve/tables.ts), through `serveComputer`: the
- * properties a Worker relies on and the behavioural suite never sees. Tables
- * are read only when a route needs them; a deployment that cannot hold the
+ * The serve side's lazy tables (serve/tables.ts) and pre-rendered pages
+ * (serve/pages.ts), through `serveComputer`: the properties a Worker relies on
+ * and the behavioural suite never sees. Tables are read only when a route
+ * needs them, and the reading routes need none; a deployment that cannot hold the
  * whole postings index refuses the corpus-wide tallies with an
  * UnavailableError instead of running out of memory; and a missing table is
  * reported clearly, without poisoning later reads.
@@ -14,7 +15,13 @@ import {
   SIMILAR_JSON,
 } from "../../src/core/artefacts.ts";
 import { type Blobs, memoryBlobs } from "../../src/core/blobs.ts";
+import { CATALOGUE_PAGE, packKey, PAGES_JSON } from "../../src/core/pages.ts";
 import { serveComputer } from "../../src/core/mod.ts";
+import {
+  createPages,
+  pageJson,
+  type Pages,
+} from "../../src/core/serve/pages.ts";
 import { UnavailableError } from "../../src/types.ts";
 import { testComputer, testData } from "../helpers.ts";
 
@@ -45,20 +52,25 @@ Deno.test("a serve-only computer reads each table only when a route needs it", a
   const computer = serveComputer(blobs);
   assertEquals(keys.size, 0); // opening reads nothing
 
+  // The catalogue and the reading routes answer from pre-rendered pages: the
+  // catalogue page, then the route index and one edition's pack. No table.
   await computer.catalogue();
-  assertEquals([...keys].sort(), [
-    ARTEFACT_FILES.catalogue,
-    ARTEFACT_FILES.manifest,
-  ]);
-
-  // A reading route adds the unit table and an edition's blocks, not the index.
+  assertEquals([...keys], [CATALOGUE_PAGE]);
   await computer.edition("test", "tw");
-  assert(keys.has(ARTEFACT_FILES.units));
-  assert(!keys.has(ARTEFACT_FILES.vocab));
-  assert(!keys.has(ARTEFACT_FILES.postings));
+  await computer.section("test", "tw", "1750", ["1"], "original");
+  assertEquals(
+    [...keys].sort(),
+    [
+      CATALOGUE_PAGE,
+      PAGES_JSON,
+      packKey("test/tw", "1750"),
+      packKey("test/tw", "1760"),
+    ].sort(),
+  );
 
-  // Search reads the vocabulary and the postings (by range).
+  // Search reads the tables, the vocabulary and the postings (by range).
   await computer.search({ q: "liberty" });
+  assert(keys.has(ARTEFACT_FILES.manifest));
   assert(keys.has(ARTEFACT_FILES.vocab));
   assert(keys.has(ARTEFACT_FILES.postings));
 });
@@ -130,15 +142,62 @@ Deno.test("without the whole index, search works and the corpus-wide tallies are
 Deno.test("a missing table is reported, and a later read retries", async () => {
   const { files } = await testData();
   const partial = new Map(files);
-  partial.delete(ARTEFACT_FILES.catalogue);
+  partial.delete(CATALOGUE_PAGE);
   let current = partial;
   const computer = serveComputer(memoryBlobs(() => current));
   await assertRejects(
     () => computer.catalogue(),
     Error,
-    `artefact ${ARTEFACT_FILES.catalogue} is missing`,
+    `artefact ${CATALOGUE_PAGE} is missing`,
   );
   // The failure was not memoised: once the table appears, it is read.
   current = files;
   assert((await computer.catalogue()).authors.length > 0);
+});
+
+Deno.test("the pages refuse a route index from another pipeline version", async () => {
+  const { files } = await testData();
+  const tampered = new Map(files);
+  const routes = JSON.parse(new TextDecoder().decode(files.get(PAGES_JSON)!));
+  tampered.set(
+    PAGES_JSON,
+    new TextEncoder().encode(
+      JSON.stringify({ ...routes, pipelineVersion: "x0" }),
+    ),
+  );
+  await assertRejects(
+    () =>
+      createPages(memoryBlobs(() => tampered)).read(
+        "edition",
+        "test",
+        "tw",
+        undefined,
+        [],
+        "edited",
+      ),
+    Error,
+    "pipeline",
+  );
+});
+
+Deno.test("pack indexes are kept under an LRU, and a failed read is retried", async () => {
+  const { files } = await testData();
+  const reference = createPages(memoryBlobs(() => files));
+  const read = (pages: Pages, edition: string) =>
+    pages.read("edition", "test", "tw", edition, [], "edited")
+      .then((page) => page && pageJson(page));
+  // A cap of one pack: reading a second edition evicts the first, and
+  // re-reading it loads its index again — the right page either way.
+  const small = createPages(memoryBlobs(() => files), 1);
+  for (const edition of ["1750", "1760", "1750"]) {
+    assertEquals(await read(small, edition), await read(reference, edition));
+  }
+  // A pack that cannot be read fails that request only.
+  const missing = new Map(files);
+  missing.delete(packKey("test/tw", "1760"));
+  let current = missing;
+  const flaky = createPages(memoryBlobs(() => current));
+  await assertRejects(() => read(flaky, "1760"), Error, "is missing");
+  current = files;
+  assertEquals(await read(flaky, "1760"), await read(reference, "1760"));
 });

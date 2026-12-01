@@ -1,10 +1,11 @@
 /**
  * The core's front door, with two ways in:
  *
- *   - `serveComputer(blobs)` — the serve path. It binds the in-process
- *     `Computer` over artefacts read through a Blobs port, trusting the build
- *     it is pointed at and never rebuilding. Every table is read lazily, on
- *     first use. This is all a Worker runs (over R2).
+ *   - `serveCore(blobs)` (or `serveComputer`) — the serve path. It binds the
+ *     in-process `Computer`, and the pre-rendered reading pages, over artefacts
+ *     read through a Blobs port, trusting the build it is pointed at and never
+ *     rebuilding. Every table is read lazily, on first use. This is all a
+ *     Worker runs (over R2).
  *   - `openComputer(io, paths)` — the local path. It rebuilds the artefacts
  *     first if they are stale or missing, then serves them from disk through
  *     the same `serveComputer`.
@@ -22,21 +23,35 @@ import type { Blobs } from "./blobs.ts";
 import { buildArtefactsToDisk, ensureArtefacts } from "./pipeline.ts";
 import { loadTables, type TableOptions } from "./serve/tables.ts";
 import { localComputer } from "./serve/localComputer.ts";
+import { createPages, type Pages } from "./serve/pages.ts";
 import type { Io } from "./io.ts";
 import type { Computer } from "../types.ts";
 
 export { buildArtefactsToDisk, PIPELINE_VERSION };
-export type { Blobs, Computer, Io, Manifest, TableOptions };
+export type { Blobs, Computer, Io, Manifest, Pages, TableOptions };
 
 /**
- * A `Computer` over the artefacts behind `blobs`. Reads nothing until asked;
- * see tables.ts for `wholeIndex`, which a deployment too small to hold the
- * whole postings index turns off.
+ * A `Computer` over the artefacts behind `blobs`, with the pre-rendered reading
+ * pages it answers from (which the HTTP server sends as they are). Reads
+ * nothing until asked; see tables.ts for `wholeIndex`, which a deployment too
+ * small to hold the whole postings index turns off.
  */
+export const serveCore = (
+  blobs: Blobs,
+  options: TableOptions = {},
+): { computer: Computer; pages: Pages } => {
+  const pages = createPages(blobs);
+  return {
+    computer: localComputer(loadTables(blobs, options), blobs, pages),
+    pages,
+  };
+};
+
+/** As `serveCore`, the `Computer` alone. */
 export const serveComputer = (
   blobs: Blobs,
   options: TableOptions = {},
-): Computer => localComputer(loadTables(blobs, options), blobs);
+): Computer => serveCore(blobs, options).computer;
 
 /**
  * Open a `Computer` over a local corpus: rebuild its artefacts first if stale
@@ -48,15 +63,12 @@ export const openComputer = async (
   io: Io,
   paths: { corpusDir: string; artefactsDir: string },
   log: (message: string) => void = () => {},
-): Promise<{ computer: Computer; manifest: Manifest }> => {
+): Promise<{ computer: Computer; pages: Pages; manifest: Manifest }> => {
   const manifest = await ensureArtefacts(
     io,
     paths.corpusDir,
     paths.artefactsDir,
     log,
   );
-  return {
-    computer: serveComputer(io.blobs(paths.artefactsDir)),
-    manifest,
-  };
+  return { ...serveCore(io.blobs(paths.artefactsDir)), manifest };
 };

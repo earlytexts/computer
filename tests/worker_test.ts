@@ -12,6 +12,7 @@ import type { CacheLike, R2BucketLike } from "../src/core/blobs.ts";
 import type { WorkerEnv } from "../src/config.ts";
 import worker, { createWorker, type WorkerContext } from "../src/worker.ts";
 import { testData } from "./helpers.ts";
+import { gunzip } from "../src/core/pages.ts";
 
 /** A fake R2 bucket serving the test artefacts under `builds/<id>/`. */
 const bucketFor = async (buildId: string) => {
@@ -61,6 +62,16 @@ const context = () => {
 const get = (path: string, headers: Record<string, string> = {}) =>
   new Request(`https://api.example${path}`, { headers });
 
+/** A response's JSON, decoded first when it went out gzipped. */
+const json = async (response: Response) => {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return JSON.parse(new TextDecoder().decode(
+    response.headers.get("content-encoding") === "gzip"
+      ? await gunzip(bytes)
+      : bytes,
+  ));
+};
+
 Deno.test("the worker serves a build from R2 and caches whole responses", async () => {
   const { bucket, reads } = await bucketFor("b1");
   const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b1" };
@@ -69,7 +80,7 @@ Deno.test("the worker serves a build from R2 and caches whole responses", async 
 
   const first = await w.fetch(get("/catalogue"), env, ctx);
   assertEquals(first.status, 200);
-  const body = await first.json();
+  const body = await json(first);
   assert(body.authors.length > 0);
   await settle();
 
@@ -77,7 +88,7 @@ Deno.test("the worker serves a build from R2 and caches whole responses", async 
   // and the client sees the route's own short cache lifetime.
   const before = reads();
   const second = await w.fetch(get("/catalogue"), env, ctx);
-  assertEquals(await second.json(), body);
+  assertEquals(await json(second), body);
   assertEquals(reads(), before);
   assertEquals(second.headers.get("cache-control"), "public, max-age=300");
   assertEquals(second.headers.get("x-client-cache-control"), null);
@@ -212,4 +223,21 @@ Deno.test("the default export uses the runtime's Cache API", async () => {
   } finally {
     await caches.delete("computer");
   }
+});
+
+Deno.test("the worker sends reading pages gzipped as stored, cached or not", async () => {
+  const { bucket } = await bucketFor("b1");
+  const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b1" };
+  const w = createWorker(() => Promise.resolve(memoryCache()));
+  const { ctx, settle } = context();
+  // Workers decodes for a client that does not take gzip, so the Worker sends
+  // the stored bytes to every client, marked for the runtime to pass through.
+  const first = await w.fetch(get("/authors/test/tw/1"), env, ctx);
+  assertEquals(first.headers.get("content-encoding"), "gzip");
+  const body = await json(first);
+  assertEquals(body.section.path, ["1"]);
+  await settle();
+  const second = await w.fetch(get("/authors/test/tw/1"), env, ctx);
+  assertEquals(second.headers.get("content-encoding"), "gzip");
+  assertEquals(await json(second), body);
 });

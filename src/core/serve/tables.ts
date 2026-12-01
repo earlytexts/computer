@@ -41,7 +41,7 @@ import {
   type UnitTable,
   type Vocab,
 } from "../artefacts.ts";
-import type { Blobs } from "../blobs.ts";
+import { type Blobs, required } from "../blobs.ts";
 import { UnavailableError } from "../../types.ts";
 
 export type Tables = {
@@ -135,14 +135,6 @@ export const once = <T>(load: () => Promise<T>): () => Promise<T> => {
       cached = undefined;
       throw error;
     });
-};
-
-/** Bytes (or text) that must exist: a missing table is a broken build. */
-const required = <T>(key: string, value: T | null): T => {
-  if (value === null) {
-    throw new Error(`artefact ${key} is missing (rebuild the artefacts)`);
-  }
-  return value;
 };
 
 /** A PostingsIndex over a postings file already in memory (the overlay). */

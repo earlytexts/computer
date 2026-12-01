@@ -14,7 +14,7 @@ const corpus = corpusDir();
 const dir = artefactsDir();
 
 const t0 = performance.now();
-const { computer, manifest } = await openComputer(
+const { computer, pages, manifest } = await openComputer(
   denoIo,
   { corpusDir: corpus, artefactsDir: dir },
   console.log,
@@ -35,7 +35,7 @@ if (warnings.length > 0) {
 }
 
 const { port, rateLimit } = serverOptions();
-const handler = createHandler({ computer, rateLimit });
+const handler = createHandler({ computer, pages, rateLimit });
 Deno.serve({ port }, (req, info) =>
   handler(
     req,

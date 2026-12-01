@@ -82,9 +82,10 @@ export const VOCAB_VERSION = 3;
  * (dtm.bin/dtm.json) landing took this to 1; the topic model (topics.bin/
  * topics.json) to 2; the borrowed-members field on EditionRef to 3; the
  * per-posting resolved-reading column in postings.bin to 4; precomputed
- * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5.
+ * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5; the
+ * pre-rendered reading pages (pages.json, pages/) to 6.
  */
-export const ARTEFACT_VERSION = 5;
+export const ARTEFACT_VERSION = 6;
 export const PIPELINE_VERSION =
   `x${EXTRACTION_VERSION}.t${TOKENIZER_VERSION}.v${VOCAB_VERSION}.a${ARTEFACT_VERSION}`;
 

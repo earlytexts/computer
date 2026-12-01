@@ -160,17 +160,21 @@ core.
 - **`build/`** — corpus → in-memory artefacts. `catalogue.ts` (scan the corpus
   through an injected `CorpusFs`, compile Markit, resolve `children` references
   and cascade metadata — how composite works like ETSS/FD/HE share text) and
-  `builder.ts` (fold the corpus into the tables).
-- **`serve/`** — artefacts → API responses. `tables.ts` (the tables, each read
-  on first use and kept: the catalogue for the catalogue route, the manifest and
-  units for the reading routes, plus the vocabulary and the postings for search
-  and the statistics; the primary postings are read by byte range per surface,
-  never whole except for the corpus-wide tallies, which a deployment can turn
-  off), `store.ts` (lazy block, token-stream, similarity, and topic-model reads
-  — the block-store and token-store LRUs and byte-range reads and the cached
-  document-term matrix and topic model, over `Blobs` — and catalogue lookups),
-  `api.ts` (pure response builders), and `localComputer.ts` (the in-process
-  `Computer`, awaiting only the tables each method needs).
+  `builder.ts` (fold the corpus into the tables), and `pages.ts` (render every
+  reading response from the serialized tables, through `serve/`'s own builders).
+- **`pages.ts`** — the pre-rendered page format: the route index, the
+  per-edition packs, page keys, and the version relabelling both sides share.
+- **`serve/`** — artefacts → API responses. `pages.ts` (the pre-rendered reading
+  pages: the route index, a small LRU of pack indexes, one byte range per page),
+  `tables.ts` (the tables, each read on first use and kept: the catalogue and
+  the manifest and units for the compare routes, plus the vocabulary and the
+  postings for search and the statistics; the primary postings are read by byte
+  range per surface, never whole except for the corpus-wide tallies, which a
+  deployment can turn off), `store.ts` (lazy block, token-stream, similarity,
+  and topic-model reads — the block-store and token-store LRUs and byte-range
+  reads and the cached document-term matrix and topic model, over `Blobs` — and
+  catalogue lookups), `api.ts` (pure response builders), and `localComputer.ts`
+  (the in-process `Computer`, awaiting only the tables each method needs).
 
 ## The text engine
 
@@ -260,6 +264,15 @@ imports neither `io.ts` nor anything else that needs Deno or node compat.
   document, each summing to 1), with the topic count, the document row labels,
   and each topic's top terms in the JSON sidecar. Trained at build time and read
   lazily by the `/topics` and `/topics/mix` routes.
+- `pages.json` + `pages/catalogue.json.gz` + `pages/<host>/<work>/<edition>.bin`
+  — every reading response rendered at build time: the catalogue, and per
+  edition its index page, full text, and each section and section full text, in
+  each version, gzipped and packed one object per edition behind a JSON index of
+  byte ranges. A version that differs from the edited one only in its `version`
+  field is not stored; the reader relabels the edited page. `pages.json` maps
+  each work to its canonical edition and each pack's index length. The HTTP
+  server sends a page's bytes as they are (`Content-Encoding: gzip`); the
+  `Computer` methods parse them.
 - `editions/<author>/<work>/<edition>/blocks.jsonl` + `text.txt` + `tokens.bin`
   — each compiled block as a JSON line (search hits are read back by byte
   range), the extracted plain text of every block, and the token stream as
@@ -291,15 +304,16 @@ must already exist, though). The corpus is compiled into memory only to
 The Worker never checks or rebuilds: CI builds, uploads, and only then deploys.
 
 Every route is answered from the artefacts, and nothing is read until a route
-needs it (serve/tables.ts): the catalogue route reads `catalogue.json`; the
-text/compare routes add the manifest and units, plus block content read lazily
-from each edition's `blocks.jsonl` under a small LRU; search and the statistics
-add the vocabulary and the postings header, then read each query surface's
-postings by byte range; collocations reads the per-edition `tokens.bin` lazily
-under its own LRU. Keywords and the collocation totals tally every posting, so
-they read the whole index (about 80 MB), which the Worker cannot hold; there
-they answer 503 until the count tables (Phase 3a of the Cloudflare plan) replace
-the scan.
+needs it: the catalogue and reading routes read their pre-rendered page (the
+route index, the edition's pack index, one byte range; serve/pages.ts); the
+compare routes read `catalogue.json`, the manifest and units, plus block content
+read lazily from each edition's `blocks.jsonl` under a small LRU
+(serve/tables.ts); search and the statistics add the vocabulary and the postings
+header, then read each query surface's postings by byte range; collocations
+reads the per-edition `tokens.bin` lazily under its own LRU. Keywords and the
+collocation totals tally every posting, so they read the whole index (about 80
+MB), which the Worker cannot hold; there they answer 503 until the count tables
+(Phase 3a of the Cloudflare plan) replace the scan.
 
 The index is keyed by surface form and queries are expanded through the
 vocabulary, so the exact/spelling/form layers share one index. Search ranks hits
