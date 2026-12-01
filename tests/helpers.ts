@@ -6,25 +6,21 @@
  * the thin wiring tests (tests/wiring/) wrap it in the HTTP/MCP servers.
  *
  * `testData` exposes the lower-level artefact build (the in-memory `Artefacts`,
- * the serialized files, the loaded `ServeArtefacts`, a block store) for the two
- * tests that care about the cache itself — io_test (the disk adapter) and
- * cache_test (the freshness/codec optimisation).
+ * the serialized files, the loaded `ServeArtefacts`, a block store) for the
+ * tests that care about the cache itself — io_test (the disk adapter),
+ * cache_test (the freshness/codec optimisation), and the store/blobs tests.
  */
 
-import {
-  ARTEFACT_FILES,
-  type ArtefactFiles,
-  type Artefacts,
-  type CorpusScan,
-  type Manifest,
-  type ServeArtefacts,
+import type {
+  ArtefactFiles,
+  Artefacts,
+  CorpusScan,
+  ServeArtefacts,
 } from "../src/core/artefacts.ts";
-import {
-  type BlockReader,
-  type BlockStore,
-  createBlockStore,
-} from "../src/core/serve/store.ts";
-import { buildArtefactsToDisk, loadForServing } from "../src/core/pipeline.ts";
+import { type Blobs, memoryBlobs } from "../src/core/blobs.ts";
+import { type BlockStore, createBlockStore } from "../src/core/serve/store.ts";
+import { loadTables } from "../src/core/serve/tables.ts";
+import { buildArtefactsToDisk } from "../src/core/pipeline.ts";
 import { type Io, openComputer } from "../src/core/mod.ts";
 import type { CatalogueFile, RawDoc } from "../src/core/build/catalogue.ts";
 import type { Dictionary } from "@earlytexts/corpus/wire";
@@ -35,8 +31,6 @@ import {
   CORPUS_ROOT,
   testCorpus,
 } from "./corpus.ts";
-
-const decoder = new TextDecoder();
 
 /** A cheap content hash, so an edited corpus map looks stale to the freshness probe. */
 const hash = (text: string): number => {
@@ -92,42 +86,12 @@ export const memoryHarness = (
         modified: hash(`${catalogue}\0${dictionary}`),
       };
     },
-    readManifest: () => {
-      const bytes = store.get(ARTEFACT_FILES.manifest);
-      return Promise.resolve(
-        bytes === undefined
-          ? null
-          : JSON.parse(decoder.decode(bytes)) as Manifest,
-      );
-    },
-    readArtefacts: () => {
-      const out: ArtefactFiles = new Map();
-      for (const name of Object.values(ARTEFACT_FILES)) {
-        const bytes = store.get(name);
-        if (bytes !== undefined) out.set(name, bytes);
-      }
-      return Promise.resolve(out);
-    },
     writeArtefacts: (_dir, written) => {
       store = new Map(written);
       state.builds++;
       return Promise.resolve();
     },
-    blockReader: (): BlockReader => ({
-      readText: (relPath) => {
-        const bytes = store.get(relPath);
-        return Promise.resolve(
-          bytes === undefined ? null : decoder.decode(bytes),
-        );
-      },
-      readRange: (relPath, offset, length) => {
-        // unitBlock only ranges into editions that have a blocks file, so the
-        // lookup always hits.
-        const bytes = store.get(relPath)!;
-        return Promise.resolve(bytes.subarray(offset, offset + length));
-      },
-      readBytes: (relPath) => Promise.resolve(store.get(relPath) ?? null),
-    }),
+    blobs: () => memoryBlobs(() => store),
   };
   return { io, files, state, written: () => store };
 };
@@ -158,8 +122,8 @@ export type TestData = {
   files: ArtefactFiles;
   /** The artefacts loaded back into served state, as the server loads them. */
   artefacts: ServeArtefacts;
-  /** A block reader over the built files, and a store built on it. */
-  blocks: BlockReader;
+  /** Blobs over the built files, and a block store built on them. */
+  blocks: Blobs;
   store: BlockStore;
   scan: CorpusScan;
   warnings: string[];
@@ -169,15 +133,15 @@ let loaded: Promise<TestData> | undefined;
 
 /**
  * Build the test corpus's artefacts once per process, through the same pipeline
- * the entry points drive (`buildArtefactsToDisk` then `loadForServing`) over an
- * in-memory `Io` — codec round-trip and freshness path included, no temp dir.
+ * the entry points drive (`buildArtefactsToDisk`, then the serve side's lazy
+ * tables) over an in-memory `Io` — codec round-trip included, no temp dir.
  */
 export const testData = (): Promise<TestData> =>
   loaded ??= (async () => {
     const { io, written } = memoryHarness();
     const built = await buildArtefactsToDisk(io, CORPUS_ROOT, "memory");
-    const artefacts = await loadForServing(io, CORPUS_ROOT, "memory");
-    const blocks = io.blockReader("memory");
+    const blocks = io.blobs("memory");
+    const artefacts = await loadTables(blocks).analysis();
     const store = createBlockStore(artefacts, blocks);
     const scan = await io.scanCorpus(CORPUS_ROOT);
     return {

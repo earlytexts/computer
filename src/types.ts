@@ -799,6 +799,10 @@ export type CollocationsParams = EditionScope & {
  *   - Version. `version` is accepted wherever the text is read live (the reading
  *     routes and search/frequency/concordance/keywords). Routes backed by a
  *     prebuilt, edited-only index (collocations, similar, topics) omit it.
+ *
+ * A method this deployment cannot answer at all (not a bad request, not a
+ * missing resource) rejects with an `UnavailableError`, which the HTTP server
+ * reports as a 503.
  */
 export type Computer = {
   catalogue: () => Promise<CatalogueResponse>;
@@ -857,3 +861,16 @@ export type Computer = {
   /** A target's topic mix (NMF over the DTM): "what this work is about". */
   topicMix: (params: TopicMixParams) => Promise<TopicMixResponse>;
 };
+
+/**
+ * Raised by a `Computer` method that this deployment cannot serve (e.g. a
+ * corpus-wide tally on a runtime too small to hold the index). A server
+ * fault, but a known and deliberate one: HTTP reports it as 503 with its
+ * message, MCP as a tool error.
+ */
+export class UnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnavailableError";
+  }
+}

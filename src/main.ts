@@ -6,7 +6,8 @@
  */
 
 import { artefactsDir, corpusDir, serverOptions } from "./config.ts";
-import { denoIo, openComputer } from "./core/mod.ts";
+import { openComputer } from "./core/mod.ts";
+import { denoIo } from "./core/io.ts";
 import { createHandler } from "./server.ts";
 
 const corpus = corpusDir();
@@ -34,4 +35,9 @@ if (warnings.length > 0) {
 }
 
 const { port, rateLimit } = serverOptions();
-Deno.serve({ port }, createHandler({ computer, rateLimit }));
+const handler = createHandler({ computer, rateLimit });
+Deno.serve({ port }, (req, info) =>
+  handler(
+    req,
+    "hostname" in info.remoteAddr ? info.remoteAddr.hostname : undefined,
+  ));

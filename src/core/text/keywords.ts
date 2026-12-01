@@ -173,12 +173,12 @@ const round2 = (n: number): number => Math.round(n * 100) / 100;
  * artefacts: the serve layer builds `scope` from request parameters and reads
  * back the ranked rows.
  */
-export const keyness = (
+export const keyness = async (
   artefacts: ServeArtefacts,
   scope: Int8Array,
   options: KeynessOptions,
-): KeynessResult => {
-  const { units, postings, overlayPostings, affectedUnits } = artefacts;
+): Promise<KeynessResult> => {
+  const { units, affectedUnits } = artefacts;
 
   let targetTokens = 0;
   let referenceTokens = 0;
@@ -192,6 +192,11 @@ export const keyness = (
     return { targetTokens, referenceTokens, rows: [] };
   }
 
+  // The tally walks every posting in the corpus, so it needs the whole index.
+  const [postings, overlayPostings] = await Promise.all([
+    artefacts.postings.whole(),
+    artefacts.overlayPostings.whole(),
+  ]);
   const { groupsFor, labels } = grouping(artefacts, options.mode);
   const target = new Float64Array(labels.length);
   const reference = new Float64Array(labels.length);

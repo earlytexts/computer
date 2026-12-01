@@ -1,0 +1,10 @@
+{
+  "name": "@earlytexts/computer-worker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@jsr/earlytexts__corpus": "0.15.2",
+    "@jsr/earlytexts__markit": "4.3.0",
+    "@modelcontextprotocol/sdk": "1.29.0"
+  }
+}

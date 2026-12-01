@@ -57,9 +57,9 @@ import {
   CAP_BIT,
   type EditionRef,
   POSITION_MASK,
-  type Postings,
   readingOf,
   type ServeArtefacts,
+  type SurfacePostings,
 } from "../artefacts.ts";
 import type { HighlightRange } from "./text.ts";
 import type { MatchLevel, Version } from "../../types.ts";
@@ -261,22 +261,23 @@ type Slot = Map<number, number[]>;
 type Accept = (id: number, reading: number) => boolean;
 
 /**
- * Add the (unit, position) pairs for the given surface ids to `out`, skipping
- * any unit in `skip`, any posting whose capitalisation bit disagrees (when
+ * Add the (unit, position) pairs of each surface's postings to `out` (`ids`
+ * runs parallel to `postings`, naming each one's surface), skipping any unit in
+ * `skip`, any posting whose capitalisation bit disagrees (when
  * `requireCapital` is set), and — for the narrow net — any posting `accept`
  * rejects. Positions are stored with CAP_BIT masked off.
  */
 const collectPostings = (
-  postings: Postings,
+  postings: SurfacePostings[],
   ids: number[],
   out: Slot,
   requireCapital: boolean | undefined,
   accept?: Accept,
   skip?: Set<number>,
 ): void => {
-  const { offsets, pairs, readings } = postings;
-  for (const id of ids) {
-    for (let p = offsets[id]; p < offsets[id + 1]; p++) {
+  postings.forEach(({ pairs, readings }, k) => {
+    const id = ids[k];
+    for (let p = 0; p < readings.length; p++) {
       const unit = pairs[p * 2];
       if (skip !== undefined && skip.has(unit)) continue;
       const packed = pairs[p * 2 + 1];
@@ -290,7 +291,7 @@ const collectPostings = (
       if (positions === undefined) out.set(unit, [position]);
       else positions.push(position);
     }
-  }
+  });
 };
 
 /** The narrow-net filter for one query word, or undefined when the net is wide
@@ -322,19 +323,20 @@ const narrowAccept = (
  * markup come from the overlay instead (with original-version positions), so
  * phrase matching stays consistent within every unit.
  */
-const slotPostings = (
+const slotPostings = async (
   artefacts: ServeArtefacts,
   word: QueryWord,
   options: SearchOptions,
   version: Version,
-): Slot => {
+): Promise<Slot> => {
   const ids = surfaceIds(artefacts, word.surface, options.match);
   const requireCapital = options.caseSensitive ? word.capital : undefined;
   const accept = narrowAccept(artefacts, word.surface, options);
   const out: Slot = new Map();
+  const primary = await artefacts.postings.surfaces(ids);
   if (version === "original") {
     collectPostings(
-      artefacts.postings,
+      primary,
       ids,
       out,
       requireCapital,
@@ -342,14 +344,14 @@ const slotPostings = (
       artefacts.affectedUnits,
     );
     collectPostings(
-      artefacts.overlayPostings,
+      await artefacts.overlayPostings.surfaces(ids),
       ids,
       out,
       requireCapital,
       accept,
     );
   } else {
-    collectPostings(artefacts.postings, ids, out, requireCapital, accept);
+    collectPostings(primary, ids, out, requireCapital, accept);
   }
   return out;
 };
@@ -486,17 +488,18 @@ const bm25Tf = (tf: number, length: number, avgLength: number): number => {
   return (tf * (BM25_K1 + 1)) / (tf + BM25_K1 * norm);
 };
 
-export const search = (
+export const search = async (
   artefacts: ServeArtefacts,
   q: string,
   filters: Filters = {},
   options: SearchOptions = DEFAULT_OPTIONS,
   version: Version = "edited",
-): SearchHit[] => {
+): Promise<SearchHit[]> => {
   const words = parseQuery(artefacts, q);
   if (words.length === 0) return [];
-  const slots = words.map((word) =>
-    slotPostings(artefacts, word, options, version)
+  // Every word's postings are read at once (in a Worker, parallel R2 ranges).
+  const slots = await Promise.all(
+    words.map((word) => slotPostings(artefacts, word, options, version)),
   );
   // A phrase can only match where every word does, so bail at the first gap.
   if (slots.some((slot) => slot.size === 0)) return [];

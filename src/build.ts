@@ -6,7 +6,8 @@
  */
 
 import { artefactsDir, corpusDir } from "./config.ts";
-import { buildArtefactsToDisk, denoIo, PIPELINE_VERSION } from "./core/mod.ts";
+import { buildArtefactsToDisk, PIPELINE_VERSION } from "./core/mod.ts";
+import { denoIo } from "./core/io.ts";
 
 const corpus = corpusDir();
 const dir = artefactsDir();

@@ -7,8 +7,8 @@
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { memoryBlobs } from "../../src/core/blobs.ts";
 import {
-  type BlockReader,
   createBlockStore,
   createDtmStore,
   createTokenStore,
@@ -48,12 +48,8 @@ Deno.test("the token store evicts the least-recently-used edition past its cap",
   assertEquals(reloaded, surfacesA);
 });
 
-/** A reader that has nothing — every read misses. */
-const emptyReader: BlockReader = {
-  readText: () => Promise.resolve(null),
-  readRange: () => Promise.reject(new Error("no range")),
-  readBytes: () => Promise.resolve(null),
-};
+/** Blobs that hold nothing — every read misses. */
+const emptyReader = memoryBlobs(() => new Map());
 
 Deno.test("a missing DTM artefact is reported, not a cryptic crash", async () => {
   const dtm = createDtmStore(emptyReader);

@@ -50,9 +50,36 @@ Environment:
 - `RATE_LIMIT_RPS` / `RATE_LIMIT_BURST` (per-client token bucket, default
   20/100; 0 disables)
 
-Clients are identified by the first `X-Forwarded-For` hop when present (set by a
-reverse proxy or a trusted upstream site forwarding its visitors' IPs), else the
-connection address.
+Clients are identified by Cloudflare's `cf-connecting-ip` when present, else the
+first `X-Forwarded-For` hop (set by a reverse proxy or a trusted upstream site
+forwarding its visitors' IPs), else the connection address.
+
+## Running on Workers
+
+In production the computer runs as a Cloudflare Worker
+([src/worker.ts](./src/worker.ts)), serving one build's artefacts from the R2
+bucket `earlytexts-computer` (under `builds/<buildId>/`) instead of from disk.
+It reads each table lazily and the postings by byte range, and never rebuilds. A
+Worker cannot hold the whole postings index, so `/keywords` and `/collocations`
+answer 503 there for now.
+
+```sh
+deno install            # node_modules for wrangler (package.json, via npm.jsr.io)
+deno task worker:dev    # the Worker on workerd at :8787, with a local R2
+deno task worker:seed   # (in another shell) copy ./artefacts into that R2
+```
+
+The seeded build is called `local`, and it stays in `.wrangler/` across
+restarts, so re-seed only after a rebuild. Wrangler bundles with esbuild, which
+cannot read `jsr:` imports. So `package.json` lists the same packages under
+their npm.jsr.io names, and `wrangler.jsonc` maps the source's specifiers onto
+them. Keep its versions in step with `deno.json`'s.
+
+[.github/workflows/deploy.yml](./.github/workflows/deploy.yml) deploys after the
+tests pass on `main`, or when the corpus repo sends a `corpus-updated` dispatch.
+It builds the corpus catalogue and the artefacts, uploads them to R2 as a new
+build, and runs `wrangler deploy --var BUILD_ID:<id>`. To roll back, redeploy
+the Worker with an earlier build ID.
 
 ## The client library
 
@@ -107,11 +134,12 @@ document-term matrix, the topic model, and each edition's blocks and token
 stream — to `ARTEFACTS_DIR`. Every route is answered from these, not from the
 corpus.
 
-The build is an optimisation, not a prerequisite: on boot the server checks the
-artefacts against the corpus (pipeline version + file count + latest mtime) and
-rebuilds them itself if they are stale or missing. The corpus catalogue under
-`$CORPUS_DIR` must already exist, though — that is what `deno task install` and
-the corpus's own `deno task build` produce.
+Locally, the build is an optimisation, not a prerequisite: on boot the server
+checks the artefacts against the corpus (pipeline version + content hash) and
+rebuilds them itself if they are stale or missing. (The Worker never rebuilds;
+CI builds before it deploys.) The corpus catalogue under `$CORPUS_DIR` must
+already exist, though — that is what `deno task install` and the corpus's own
+`deno task build` produce.
 
 The on-disk format, the freshness rules, and the offset invariant that ties them
 to the corpus are documented in

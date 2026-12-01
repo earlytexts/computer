@@ -2,7 +2,7 @@
  * The on-disk artefact format: the types describing every derived artefact, the
  * pipeline version that stamps them, the corpus fingerprint used to tell fresh
  * artefacts from stale, and the codec that turns built artefacts into bytes and
- * back (serializeArtefacts / parseArtefacts). The builder (builder.ts) produces
+ * back (serializeArtefacts and the parse* functions). The builder (builder.ts) produces
  * the in-memory Artefacts and the store (store.ts) consumes the ServeArtefacts;
  * this module is the format authority between them, doing no I/O of its own (the
  * io adapter reads and writes the bytes) and importing neither side.
@@ -60,12 +60,12 @@
  * points into it. The pipeline version (extraction + tokenizer) is stamped
  * into the manifest; artefacts from another version are never served.
  *
- * parseArtefacts reads only the manifest, catalogue, vocab, units, and postings
- * (tens of MB) into the in-memory ServeArtefacts; block content is fetched from
- * blocks.jsonl on demand through a BlockReader (by byte range per search hit,
- * or a whole edition at a time, cached, for the text and compare routes), and
- * the text blobs and token streams are not read at all (they exist for future
- * corpus analysis and for rebuilding the index quickly).
+ * The serve side (serve/tables.ts) reads these lazily, table by table, through
+ * the parsers below: the manifest, catalogue, units, and vocab whole (JSON), the
+ * postings by byte range per surface (postingsRanges), block content from
+ * blocks.jsonl on demand (by byte range per search hit, or a whole edition at a
+ * time for the text and compare routes). The text blobs are not read at all
+ * (they exist for future corpus analysis and for rebuilding the index).
  */
 
 import type { Reading } from "@earlytexts/corpus/wire";
@@ -146,7 +146,7 @@ export const ARTEFACT_FILES = {
 
 /**
  * The DTM artefact files. Kept out of ARTEFACT_FILES on purpose: those are the
- * tables read into memory at boot (readArtefacts/parseArtefacts), whereas the
+ * tables every query route reads (serve/tables.ts), whereas the
  * DTM is written at build time and read lazily by the vector routes (item 3/4),
  * exactly as tokens.bin is. The codec (de)serializes it through parseDtm.
  */
@@ -276,7 +276,7 @@ export type CatalogueArtefact = {
  * its own — the register is the single source of truth.
  *
  * The distinct spelling- and lemma-word bucket tables (and the surface sets that
- * share each) are derived from `readings` at load (see parseArtefacts), not
+ * share each) are derived from `readings` at load (see bucketSurfaces), not
  * stored. Each posting names, by index into its surface's `readings`, the
  * reading that occurrence resolved to (or the EXEMPT sentinel), so `readingOf`
  * recovers the words of any single occurrence.
@@ -318,6 +318,26 @@ export type Postings = {
   /** the resolved reading of each posting (index into the surface's readings,
    * or READING_EXEMPT), parallel to `pairs` at half its length */
   readings: Uint32Array;
+};
+
+/** One surface's slice of a postings file: its (unit, position) pairs and the
+ * resolved reading of each, as in Postings but for that surface alone. */
+export type SurfacePostings = {
+  pairs: Uint32Array;
+  readings: Uint32Array;
+};
+
+/**
+ * Serve-time access to a postings file. Queries read only the surfaces they
+ * expand to (`surfaces`, by byte range where the store allows); the corpus-wide
+ * tallies (keywords, the collocation totals) need every posting at once
+ * (`whole`), which a deployment too small to hold the index refuses.
+ */
+export type PostingsIndex = {
+  /** The postings of each surface id, in the order given. */
+  surfaces: (ids: number[]) => Promise<SurfacePostings[]>;
+  /** The whole index (rejects where the deployment cannot hold it). */
+  whole: () => Promise<Postings>;
 };
 
 /**
@@ -407,15 +427,24 @@ export type Artefacts = {
   topics: Topics;
 };
 
-/** Everything the server holds in memory to answer requests. */
-export type ServeArtefacts = {
+/**
+ * What the reading routes need beyond the catalogue: the edition list and the
+ * unit table, to find a block's edition file and its line or byte range.
+ */
+export type ReadingTables = {
   manifest: Manifest;
+  units: UnitTable;
+  /** edition index -> its unit indices, in blocks.jsonl line order */
+  editionUnits: number[][];
+};
+
+/** Everything the analysis routes (search and the statistics) read. */
+export type ServeArtefacts = ReadingTables & {
   catalogue: CatalogueArtefact;
   vocab: Vocab;
-  units: UnitTable;
-  postings: Postings;
+  postings: PostingsIndex;
   /** Original-text overlay (see Artefacts); empty when nothing is edited. */
-  overlayPostings: Postings;
+  overlayPostings: PostingsIndex;
   /** Units the overlay covers — read from it, not `postings`, for original. */
   affectedUnits: Set<number>;
   /** distinct spelling words across every reading, sorted (query lookup) */
@@ -426,8 +455,6 @@ export type ServeArtefacts = {
   spellingSurfaces: number[][];
   /** lemma index -> surfaces some reading of which has that lemma word */
   lemmaSurfaces: number[][];
-  /** edition index -> its unit indices, in blocks.jsonl line order */
-  editionUnits: number[][];
 };
 
 /* ----------------------------- freshness ----------------------------- */
@@ -471,7 +498,7 @@ const postingsBytes = (postings: Postings): Uint8Array =>
  * Serialize built artefacts to a relative-path -> bytes map: the in-memory
  * tables become exactly the bytes the io adapter writes to disk, with no
  * filesystem concerns here. The per-edition files live under editionDir(); the
- * fixed tables under ARTEFACT_FILES. The inverse is parseArtefacts.
+ * fixed tables under ARTEFACT_FILES. The inverse is the parse* family.
  */
 export const serializeArtefacts = (artefacts: Artefacts): ArtefactFiles => {
   const files: ArtefactFiles = new Map();
@@ -514,72 +541,99 @@ export const serializeArtefacts = (artefacts: Artefacts): ArtefactFiles => {
   return files;
 };
 
-const readPostings = (bytes: Uint8Array, split: number): Postings => {
-  const words = new Uint32Array(
-    bytes.buffer,
-    bytes.byteOffset,
-    bytes.length / 4,
-  );
-  const total = words[split - 1]; // offsets[surfaces] = posting count (split = surfaces + 1)
+/** A Uint32 view over `bytes`, copied first if they are not 4-byte aligned. */
+export const uint32s = (bytes: Uint8Array): Uint32Array =>
+  bytes.byteOffset % 4 === 0
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2)
+    : new Uint32Array(bytes.slice().buffer);
+
+/**
+ * The number of Uint32 words at the head of a postings file: the offsets table,
+ * one per surface plus a closing total (`split` = surfaces + 1). Reading just
+ * these bytes is enough to locate any surface's postings (postingsRanges).
+ */
+export const postingsSplit = (vocab: Vocab): number =>
+  vocab.surfaces.length + 1;
+
+/**
+ * Where one surface's postings sit in a postings file, given its offsets table:
+ * the byte range of its (unit, position) pairs and of its reading column. The
+ * file is the offsets, then every pair (grouped by surface), then every
+ * reading, all little-endian Uint32 — so both ranges are contiguous.
+ */
+export const postingsRanges = (
+  offsets: Uint32Array,
+  id: number,
+): {
+  count: number;
+  pairs: { offset: number; length: number };
+  readings: { offset: number; length: number };
+} => {
+  const split = offsets.length;
+  const total = offsets[split - 1];
+  const first = offsets[id];
+  const count = offsets[id + 1] - first;
   return {
-    offsets: words.subarray(0, split),
-    pairs: words.subarray(split, split + total * 2),
-    readings: words.subarray(split + total * 2, split + total * 3),
+    count,
+    pairs: { offset: (split + first * 2) * 4, length: count * 8 },
+    readings: { offset: (split + total * 2 + first) * 4, length: count * 4 },
   };
 };
 
+/** Parse a whole postings file into its three columns. */
+export const parsePostings = (bytes: Uint8Array, split: number): Postings => {
+  const all = uint32s(bytes);
+  const total = all[split - 1]; // offsets[surfaces] = posting count
+  return {
+    offsets: all.subarray(0, split),
+    pairs: all.subarray(split, split + total * 2),
+    readings: all.subarray(split + total * 2, split + total * 3),
+  };
+};
+
+/** The postings of each surface id, sliced from a whole in-memory index. */
+export const slicePostings = (
+  postings: Postings,
+  ids: number[],
+): SurfacePostings[] =>
+  ids.map((id) => {
+    const first = postings.offsets[id];
+    const end = postings.offsets[id + 1];
+    return {
+      pairs: postings.pairs.subarray(first * 2, end * 2),
+      readings: postings.readings.subarray(first, end),
+    };
+  });
+
 /**
- * Parse the fixed artefact tables into the in-memory state the server holds,
- * deriving the surface/spelling/form and edition->unit indices. Block content
- * is not read here — it is fetched lazily through a BlockReader at serve time.
- * The inverse of serializeArtefacts; throws on a pipeline-version mismatch.
+ * Parse the manifest, refusing artefacts from another pipeline version: the
+ * one check that guards every other table, since they were all built together.
  */
-export const parseArtefacts = (files: ArtefactFiles): ServeArtefacts => {
-  const text = (name: string): string => decoder.decode(files.get(name));
-  const manifest = JSON.parse(text(ARTEFACT_FILES.manifest)) as Manifest;
+export const parseManifest = (text: string): Manifest => {
+  const manifest = JSON.parse(text) as Manifest;
   if (manifest.pipelineVersion !== PIPELINE_VERSION) {
     throw new Error(
       `artefacts were built by pipeline ${manifest.pipelineVersion}; ` +
         `this is ${PIPELINE_VERSION}`,
     );
   }
-  const catalogue = JSON.parse(
-    text(ARTEFACT_FILES.catalogue),
-  ) as CatalogueArtefact;
-  const vocab = JSON.parse(text(ARTEFACT_FILES.vocab)) as Vocab;
-  const units = JSON.parse(text(ARTEFACT_FILES.units)) as UnitTable;
-  const split = vocab.surfaces.length + 1;
-  const postings = readPostings(files.get(ARTEFACT_FILES.postings)!, split);
-  const overlayPostings = readPostings(
-    files.get(ARTEFACT_FILES.postingsOriginal)!,
-    split,
-  );
-  const overlay = JSON.parse(text(ARTEFACT_FILES.overlay)) as {
-    affectedUnits: number[];
-  };
-  const { spellings, lemmas, spellingSurfaces, lemmaSurfaces } = bucketSurfaces(
-    vocab,
-  );
-  // Units are written to each edition's blocks.jsonl in units.edition order,
-  // so this groups them in blocks.jsonl line order.
+  return manifest;
+};
+
+/**
+ * Each edition's unit indices, in blocks.jsonl line order. Units are written to
+ * each edition's blocks.jsonl in units.edition order, so grouping them in table
+ * order yields line order.
+ */
+export const groupEditionUnits = (
+  manifest: Manifest,
+  units: UnitTable,
+): number[][] => {
   const editionUnits: number[][] = manifest.editions.map(() => []);
   for (let unit = 0; unit < units.edition.length; unit++) {
     editionUnits[units.edition[unit]].push(unit);
   }
-  return {
-    manifest,
-    catalogue,
-    vocab,
-    units,
-    postings,
-    overlayPostings,
-    affectedUnits: new Set(overlay.affectedUnits),
-    spellings,
-    lemmas,
-    spellingSurfaces,
-    lemmaSurfaces,
-    editionUnits,
-  };
+  return editionUnits;
 };
 
 /**
@@ -589,7 +643,7 @@ export const parseArtefacts = (files: ArtefactFiles): ServeArtefacts => {
  * surface it could be a reading of). A surface is listed once per bucket even
  * when several of its readings share the word.
  */
-const bucketSurfaces = (
+export const bucketSurfaces = (
   vocab: Vocab,
 ): {
   spellings: string[];
@@ -632,7 +686,7 @@ const bucketSurfaces = (
 /**
  * Reconstruct the DTM from its two files (the bytes of dtm.json and dtm.bin).
  * The inverse of the DTM half of serializeArtefacts. Read lazily by the vector
- * routes (similarity, topics) — not by parseArtefacts, which loads only what the
+ * routes (similarity, topics) — not by the tables loader, which reads only what the
  * search/text routes need. The typed-array views borrow `bin`'s buffer, so it
  * must be 4-byte aligned (a whole-file read is).
  */

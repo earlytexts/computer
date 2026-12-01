@@ -1,24 +1,25 @@
 /**
- * The two phase transitions that the entry points drive, factored out so they
+ * The two phase transitions the local entry points drive, factored out so they
  * share one implementation instead of each pasting the steps:
  *
  *   BUILD   corpus ──► artefacts/ on disk        (buildArtefactsToDisk)
- *   LOAD    artefacts/ ──► in-memory ServeArtefacts, rebuilding first if the
- *           on-disk artefacts are stale or missing (loadForServing)
+ *   ENSURE  rebuild the artefacts first if they are stale or missing, and
+ *           report the manifest the server will run from (ensureArtefacts)
  *
  * Both take an Io adapter: all filesystem effects go through it, and the steps
  * between (loadCatalogue, buildArtefacts, the codec, isFresh) are pure. build.ts
- * is the CLI for the build; main.ts and stdio.ts call loadForServing. The
- * freshness-then-rebuild logic lives here only.
+ * is the CLI for the build; main.ts and stdio.ts ensure, then serve. Serving
+ * itself (serveComputer) never builds: a Worker cannot, so the freshness logic
+ * lives here only, on the local path.
  */
 
 import {
+  ARTEFACT_FILES,
   type Artefacts,
   type CorpusScan,
   isFresh,
-  parseArtefacts,
+  type Manifest,
   serializeArtefacts,
-  type ServeArtefacts,
 } from "./artefacts.ts";
 import { buildArtefacts } from "./build/builder.ts";
 import { loadCatalogue } from "./build/catalogue.ts";
@@ -43,25 +44,33 @@ export const buildArtefactsToDisk = async (
 };
 
 /**
- * Load the artefacts the server runs from, rebuilding them from the corpus
- * first if they are stale or missing (so a `deno task build` is an
- * optimisation, not a requirement). `log` receives the freshness/rebuild line;
- * callers point it at stdout (HTTP) or stderr (stdio), or pass nothing to stay
- * quiet.
+ * Make sure the artefacts in `artefactsDir` are fresh for the corpus, rebuilding
+ * them first if they are stale or missing (so a `deno task build` is an
+ * optimisation, not a requirement), and return their manifest. `log` receives
+ * the freshness/rebuild line (openComputer passes its caller's, or a no-op).
  */
-export const loadForServing = async (
+export const ensureArtefacts = async (
   io: Io,
   corpusDir: string,
   artefactsDir: string,
-  log: (message: string) => void = () => {},
-): Promise<ServeArtefacts> => {
+  log: (message: string) => void,
+): Promise<Manifest> => {
   const scan = await io.scanCorpus(corpusDir);
-  const manifest = await io.readManifest(artefactsDir);
-  if (manifest !== null && isFresh(manifest, scan)) {
+  const existing = await readManifest(io, artefactsDir);
+  if (existing !== null && isFresh(existing, scan)) {
     log(`Artefacts: ${artefactsDir} (fresh)`);
-  } else {
-    log(`Artefacts: ${artefactsDir} (stale or missing; rebuilding)`);
-    await buildArtefactsToDisk(io, corpusDir, artefactsDir, scan);
+    return existing;
   }
-  return parseArtefacts(await io.readArtefacts(artefactsDir));
+  log(`Artefacts: ${artefactsDir} (stale or missing; rebuilding)`);
+  return (await buildArtefactsToDisk(io, corpusDir, artefactsDir, scan))
+    .manifest;
+};
+
+/** The artefacts' manifest, or null when absent (the freshness probe). */
+const readManifest = async (
+  io: Io,
+  artefactsDir: string,
+): Promise<Manifest | null> => {
+  const text = await io.blobs(artefactsDir).getText(ARTEFACT_FILES.manifest);
+  return text === null ? null : JSON.parse(text) as Manifest;
 };

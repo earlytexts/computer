@@ -1,0 +1,36 @@
+// The computer as a Cloudflare Worker (src/worker.ts), serving one build's
+// artefacts from R2. See ARCHITECTURE.md ("Running on Workers").
+//
+//   deno task worker:dev    local runtime (workerd) with simulated R2
+//   deno task worker:seed   mirror ./artefacts into the local R2 as build "local"
+//
+// CI deploys with `wrangler deploy --var BUILD_ID:<id>` after uploading that
+// build to builds/<id>/ (see .github/workflows/deploy.yml).
+{
+  "name": "earlytexts-computer",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-01",
+  // esbuild cannot read deno.json's jsr: imports, so the source's specifiers
+  // are mapped onto the packages `deno install` puts in node_modules (from
+  // package.json, through npm.jsr.io; see .npmrc). An alias, not an npm alias
+  // package: there stays one installed copy of markit.
+  "alias": {
+    "@earlytexts/markit": "@jsr/earlytexts__markit",
+    "@earlytexts/corpus/wire": "@jsr/earlytexts__corpus/wire"
+  },
+  "r2_buckets": [
+    { "binding": "ARTEFACTS", "bucket_name": "earlytexts-computer" }
+  ],
+  // Per-client limit (keyed by cf-connecting-ip), in place of the in-process
+  // token bucket, which is per isolate and so useless here. 1,200 a minute is
+  // the local default's 20 a second.
+  "ratelimits": [
+    {
+      "name": "RATE_LIMITER",
+      "namespace_id": "8420",
+      "simple": { "limit": 1200, "period": 60 }
+    }
+  ],
+  "observability": { "enabled": true },
+  "workers_dev": true
+}

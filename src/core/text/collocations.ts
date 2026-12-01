@@ -98,14 +98,14 @@ const llCell = (observed: number, expected: number): number =>
  * (every collocate's total, and N) come from the inverted index over the same
  * scope, so the rates are consistent with the search/keyness counts.
  */
-export const collocations = (
+export const collocations = async (
   artefacts: ServeArtefacts,
   scope: Int8Array,
   nodeSurfaces: Set<number>,
   nodeUnits: Map<number, Uint32Array>,
   options: CollocationOptions,
-): CollocationResult => {
-  const { units, postings } = artefacts;
+): Promise<CollocationResult> => {
+  const { units } = artefacts;
 
   let scopeTokens = 0;
   for (let unit = 0; unit < scope.length; unit++) {
@@ -121,7 +121,9 @@ export const collocations = (
   for (const id of nodeSurfaces) nodeGroups.add(groupOf[id]);
 
   // Marginal frequency of every group in scope (C1, and via the sum, N's
-  // breakdown), from the inverted index — the same pass keyness counts over.
+  // breakdown), from the inverted index — the same pass keyness counts over,
+  // so it needs the whole index.
+  const postings = await artefacts.postings.whole();
   const total = new Float64Array(labels.length);
   for (let id = 0; id < groupOf.length; id++) {
     const group = groupOf[id];

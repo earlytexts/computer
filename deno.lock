@@ -1,11 +1,13 @@
 {
   "version": "5",
   "specifiers": {
-    "jsr:@earlytexts/corpus@0.15": "0.15.2",
-    "jsr:@earlytexts/markit@4.1.0": "4.1.0",
+    "jsr:@earlytexts/corpus@~0.15.2": "0.15.2",
+    "jsr:@earlytexts/markit@4.3.0": "4.3.0",
     "jsr:@earlytexts/markit@^4.3.0": "4.3.0",
     "jsr:@std/assert@1": "1.0.19",
     "jsr:@std/internal@^1.0.12": "1.0.14",
+    "npm:@jsr/earlytexts__corpus@0.15.2": "0.15.2",
+    "npm:@jsr/earlytexts__markit@4.3.0": "4.3.0",
     "npm:@modelcontextprotocol/sdk@1.29.0": "1.29.0_zod@4.4.3"
   },
   "jsr": {
@@ -17,9 +19,6 @@
     },
     "@earlytexts/markit@3.6.1": {
       "integrity": "c4dab1930015c8c74a4041eaa06b60e26d99eb0c665e398718d5452535c11209"
-    },
-    "@earlytexts/markit@4.1.0": {
-      "integrity": "5796dd43e575f9a4bfef3527159bec2a31ec694f4f4a1eda55451d94fbccb832"
     },
     "@earlytexts/markit@4.3.0": {
       "integrity": "ef30df7272e5e182c4ec450cc53d5ae10d3b7118c4dfe966423f41945c56812f"
@@ -40,6 +39,17 @@
       "dependencies": [
         "hono"
       ]
+    },
+    "@jsr/earlytexts__corpus@0.15.2": {
+      "integrity": "sha512-yZaVyeUnDIXk+RmpCzWpEUtmbP+WY0MncdDizoykbt4BDOk50lvVCtBIwI0Vy9dN7ca++XE7Z84qIftHs8yH1A==",
+      "dependencies": [
+        "@jsr/earlytexts__markit"
+      ],
+      "tarball": "https://npm.jsr.io/~/11/@jsr/earlytexts__corpus/0.15.2.tgz"
+    },
+    "@jsr/earlytexts__markit@4.3.0": {
+      "integrity": "sha512-Ii3GqZGKOZpjr2E+Q2CcxrXW+Yg+TDoXvRpOaVPZNSQXXzFAJPjIS0vSx6hc8NxLfoNx1NwHITOT2RHg1Bi43w==",
+      "tarball": "https://npm.jsr.io/~/11/@jsr/earlytexts__markit/4.3.0.tgz"
     },
     "@modelcontextprotocol/sdk@1.29.0_zod@4.4.3": {
       "integrity": "sha512-zo37mZA9hJWpULgkRpowewez1y6ML5GsXJPY8FI0tBBCd77HEvza4jDqRKOXgHNn867PVGCyTdzqpz0izu5ZjQ==",
@@ -552,10 +562,17 @@
   },
   "workspace": {
     "dependencies": [
-      "jsr:@earlytexts/corpus@0.15",
-      "jsr:@earlytexts/markit@4.1.0",
+      "jsr:@earlytexts/corpus@~0.15.2",
+      "jsr:@earlytexts/markit@4.3.0",
       "jsr:@std/assert@1",
       "npm:@modelcontextprotocol/sdk@1.29.0"
-    ]
+    ],
+    "packageJson": {
+      "dependencies": [
+        "npm:@jsr/earlytexts__corpus@0.15.2",
+        "npm:@jsr/earlytexts__markit@4.3.0",
+        "npm:@modelcontextprotocol/sdk@1.29.0"
+      ]
+    }
   }
 }

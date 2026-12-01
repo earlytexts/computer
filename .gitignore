@@ -3,3 +3,5 @@ artefacts
 dev/state
 coverage
 .corpus
+.wrangler
+.dev.vars

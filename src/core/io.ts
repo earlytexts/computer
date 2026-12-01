@@ -1,43 +1,46 @@
 /**
  * The imperative shell: the one module that touches the filesystem. Everything
  * below it is either pure (buildArtefacts, the codec in artefacts.ts, isFresh)
- * or reaches the disk only through a port defined here — a CatalogueReader for
- * the corpus's compiled output and a BlockReader for lazy per-request block
- * reads. The entry points construct `denoIo` and pass it to the pipeline; tests
- * pass an in-memory equivalent.
+ * or reaches the disk only through a port — a CatalogueReader for the corpus's
+ * compiled output, and the read-only Blobs (blobs.ts) the serve side reads the
+ * artefacts through. The local entry points construct `denoIo` and pass it to
+ * the pipeline; tests pass an in-memory equivalent; the Worker never imports
+ * this module (it reads R2 instead).
  *
  * The corpus is consumed as the compiled `catalogue/` the corpus build produces
  * (catalogue.json + per-edition documents), never by scanning `.mit` directly.
  *
- * Invariant: this is the only file in src/ that calls Deno's filesystem APIs.
+ * Invariant: this is the only file in src/ that touches the filesystem. The
+ * build side uses Deno's APIs; the serve side's reader (fsBlobs) uses
+ * `node:fs/promises`, so it runs unchanged on Deno, Bun, or Node.
  */
 
+import { open, readFile } from "node:fs/promises";
 import type {
   CatalogueFile,
   CatalogueReader,
   RawDoc,
 } from "./build/catalogue.ts";
 import type { Dictionary } from "@earlytexts/corpus/wire";
-import type { BlockReader } from "./serve/store.ts";
+import type { Blobs } from "./blobs.ts";
 import {
   ARTEFACT_FILES,
   type ArtefactFiles,
   type CorpusScan,
-  type Manifest,
 } from "./artefacts.ts";
 
-/** The filesystem capabilities the build and serve pipelines need. */
+/**
+ * The capabilities the local pipeline needs: read the compiled corpus,
+ * fingerprint it, write the artefacts, and read them back (as Blobs, the same
+ * port the Worker serves R2 through).
+ */
 export interface Io extends CatalogueReader {
-  /** Fingerprint the compiled catalogue (its size and modification time). */
+  /** Fingerprint the compiled catalogue (its size and content hash). */
   scanCorpus(corpusDir: string): Promise<CorpusScan>;
-  /** The artefacts' manifest, or null when absent (the freshness probe). */
-  readManifest(dir: string): Promise<Manifest | null>;
-  /** Read the fixed artefact tables (not the per-edition block files). */
-  readArtefacts(dir: string): Promise<ArtefactFiles>;
   /** Write serialized artefacts to `dir`, replacing what was there. */
   writeArtefacts(dir: string, files: ArtefactFiles): Promise<void>;
-  /** A lazy block reader rooted at an artefacts directory. */
-  blockReader(dir: string): BlockReader;
+  /** Read-only access to the artefacts under `dir`. */
+  blobs(dir: string): Blobs;
 }
 
 const readJson = async <T>(path: string): Promise<T | null> => {
@@ -83,24 +86,6 @@ const scanCorpus = async (corpusDir: string): Promise<CorpusScan> => {
   }
 };
 
-const readManifest = async (dir: string): Promise<Manifest | null> => {
-  try {
-    return JSON.parse(
-      await Deno.readTextFile(`${dir}/${ARTEFACT_FILES.manifest}`),
-    ) as Manifest;
-  } catch {
-    return null;
-  }
-};
-
-const readArtefacts = async (dir: string): Promise<ArtefactFiles> => {
-  const files: ArtefactFiles = new Map();
-  for (const name of Object.values(ARTEFACT_FILES)) {
-    files.set(name, await Deno.readFile(`${dir}/${name}`));
-  }
-  return files;
-};
-
 /**
  * Write the serialized artefacts to `dir`, replacing what was there. Refuses to
  * clear a directory that doesn't look like an artefacts directory. The manifest
@@ -138,39 +123,55 @@ const writeArtefacts = async (
   }
 };
 
-const blockReader = (dir: string): BlockReader => ({
-  readText: async (relPath) => {
+/**
+ * Blobs over an artefacts directory, through `node:fs/promises`. A missing file
+ * reads as null; a range is read with one positioned read (looping only if the
+ * OS returns it short) and comes back short when the file ends sooner.
+ */
+export const fsBlobs = (dir: string): Blobs => {
+  const get = async (key: string): Promise<Uint8Array | null> => {
     try {
-      return await Deno.readTextFile(`${dir}/${relPath}`);
+      return new Uint8Array(await readFile(`${dir}/${key}`));
     } catch {
-      return null; // a stub edition has no blocks file
+      return null;
     }
-  },
-  readRange: async (relPath, offset, length) => {
-    const path = `${dir}/${relPath}`;
-    const buffer = new Uint8Array(length);
-    const file = await Deno.open(path, { read: true });
-    try {
-      await file.seek(offset, Deno.SeekMode.Start);
-      let read = 0;
-      while (read < length) {
-        const n = await file.read(buffer.subarray(read));
-        if (n === null) throw new Error(`unexpected EOF in ${path}`);
-        read += n;
+  };
+  return {
+    get,
+    getText: async (key) => {
+      try {
+        return await readFile(`${dir}/${key}`, "utf8");
+      } catch {
+        return null;
       }
-    } finally {
-      file.close();
-    }
-    return buffer;
-  },
-  readBytes: async (relPath) => {
-    try {
-      return await Deno.readFile(`${dir}/${relPath}`);
-    } catch {
-      return null; // a stub edition has no tokens file
-    }
-  },
-});
+    },
+    getRange: async (key, offset, length) => {
+      let file;
+      try {
+        file = await open(`${dir}/${key}`, "r");
+      } catch {
+        return null;
+      }
+      try {
+        const buffer = new Uint8Array(length);
+        let read = 0;
+        while (read < length) {
+          const { bytesRead } = await file.read(
+            buffer,
+            read,
+            length - read,
+            offset + read,
+          );
+          if (bytesRead === 0) break;
+          read += bytesRead;
+        }
+        return read === length ? buffer : buffer.slice(0, read);
+      } finally {
+        await file.close();
+      }
+    },
+  };
+};
 
 /** The production io adapter, backed by Deno's filesystem. */
 export const denoIo: Io = {
@@ -181,8 +182,6 @@ export const denoIo: Io = {
   readDictionary: (corpusDir) =>
     readJson<Dictionary>(`${corpusDir}/catalogue/dictionary.json`),
   scanCorpus,
-  readManifest,
-  readArtefacts,
   writeArtefacts,
-  blockReader,
+  blobs: fsBlobs,
 };
