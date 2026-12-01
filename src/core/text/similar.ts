@@ -31,6 +31,7 @@
 
 import type { DocRef, Dtm, EditionRef } from "../artefacts.ts";
 import type { SimilarLevel } from "../../types.ts";
+import { writtenBy } from "./search.ts";
 
 /** The most items a similarity query returns, and so the most the build stores. */
 export const MAX_SIMILAR = 200;
@@ -107,23 +108,19 @@ export const similar = (
   return rows.slice(0, options.limit);
 };
 
-/**
- * The key a target's stored ranking is filed under. The target's author is
- * part of it because the excluded "own work" is matched by author and work
- * (so a co-authored edition has one ranking per author).
- */
+/** The key a target's stored ranking is filed under. */
 export const similarKey = (
   level: SimilarLevel,
-  author: string,
   edition: number,
   sectionKey: string,
-): string => `${level}\t${author}\t${edition}\t${sectionKey}`;
+): string => `${level}\t${edition}\t${sectionKey}`;
 
 /**
  * Resolve a similarity/topic target's edition: the named printing, or the work's
  * canonical edition when omitted (the work level always takes the canonical
- * printing). Returns the edition's manifest index and its year slug, or undefined
- * when the author/work/edition is absent. Shared by `similar` and `topicMix`.
+ * printing). The author is any of the work's authors or its host slug (see
+ * `writtenBy`). Returns the edition's manifest index and its year slug, or
+ * undefined when the author/work/edition is absent. Shared by `similar` and `topicMix`.
  */
 export const resolveTargetEdition = (
   editions: EditionRef[],
@@ -134,7 +131,7 @@ export const resolveTargetEdition = (
 ): { index: number; slug: string } | undefined => {
   const want = level === "work" ? undefined : edition;
   const index = editions.findIndex((ref) =>
-    ref.authors.includes(author) && ref.work === work &&
+    writtenBy(ref, author) && ref.work === work &&
     (want === undefined ? ref.canonical : ref.edition === want)
   );
   return index === -1 ? undefined : { index, slug: editions[index].edition };
@@ -161,8 +158,9 @@ export const targetDocs = (
 };
 
 /**
- * The candidate items for a target by `author` of `work`: the documents of the
- * canonical editions (the result universe), minus the target's own work,
+ * The candidate items for a target in `target`'s work: the documents of the
+ * canonical editions (the result universe), minus the target's own work (the
+ * same host slug and work slug, so however the request named its author),
  * grouped at the chosen level. `groupDocs[g]` lists group g's document rows
  * (what `similar` scores); `firstDoc[g]` is its first row, which identifies the
  * item (its edition, and at the section level its section).
@@ -171,8 +169,7 @@ export const similarCandidates = (
   docs: ArrayLike<DocRef>,
   editions: EditionRef[],
   level: SimilarLevel,
-  author: string,
-  work: string,
+  target: EditionRef,
 ): { groupDocs: number[][]; firstDoc: number[] } => {
   const groupDocs: number[][] = [];
   const firstDoc: number[] = [];
@@ -180,7 +177,7 @@ export const similarCandidates = (
   for (let d = 0; d < docs.length; d++) {
     const ref = editions[docs[d].edition];
     if (!ref.canonical) continue;
-    if (ref.authors.includes(author) && ref.work === work) continue;
+    if (ref.hostSlug === target.hostSlug && ref.work === target.work) continue;
     const key = level === "work"
       ? `${ref.hostSlug}/${ref.work}`
       : level === "edition"

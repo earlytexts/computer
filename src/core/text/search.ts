@@ -461,11 +461,20 @@ export const scopeEditions = (
   });
   if (filters.author !== undefined) {
     editions.forEach((ref, i) => {
-      if (!ref.authors.includes(filters.author!)) mask[i] = 0;
+      if (!writtenBy(ref, filters.author!)) mask[i] = 0;
     });
   }
   return mask;
 };
+
+/**
+ * Whether an author filter covers an edition: the slug names one of its
+ * authors (membership, so a co-author's filter finds a shared work), or it is
+ * the work's host slug, the joint identity a co-authored work's URLs use
+ * (e.g. "bell-dee"), so a filter taken from a work's URL finds that work.
+ */
+export const writtenBy = (ref: EditionRef, author: string): boolean =>
+  ref.hostSlug === author || ref.authors.includes(author);
 
 /* -------------------------------- BM25 -------------------------------- */
 

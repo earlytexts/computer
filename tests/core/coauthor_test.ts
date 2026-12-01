@@ -103,3 +103,68 @@ Deno.test("naming a co-author with no author file warns but still builds", async
   assert(zz !== undefined);
   assert(zz.works.some((w) => w.slug === "ghost"));
 });
+
+Deno.test("a co-authored work's host slug scopes the analysis routes", async () => {
+  const { computer } = await coComputer();
+  // The sites name a work by its URL identity (the joint host), so a
+  // work-scoped query under "bell-dee" must find what either author's does.
+  const scope = { work: "corr" };
+  const viaHost = await computer.search({
+    q: "liberty",
+    author: "bell-dee",
+    ...scope,
+  });
+  const viaDee = await computer.search({
+    q: "liberty",
+    author: "dee",
+    ...scope,
+  });
+  assert(viaHost.total > 0);
+  assertEquals(viaHost, viaDee);
+  assertEquals(
+    (await computer.frequency({ q: "liberty", author: "bell-dee", ...scope }))
+      .total,
+    (await computer.frequency({ q: "liberty", author: "dee", ...scope })).total,
+  );
+  assertEquals(
+    (await computer.concordance({ q: "liberty", author: "bell-dee", ...scope }))
+      .total,
+    (await computer.concordance({ q: "liberty", author: "dee", ...scope }))
+      .total,
+  );
+  // The host alone scopes to its co-authored works.
+  const hostOnly = await computer.search({ q: "virtue", author: "bell-dee" });
+  assert(hostOnly.total > 0);
+  assert(hostOnly.results.every((r) => r.work === "corr"));
+});
+
+Deno.test("similarity and topic mixes resolve a co-authored work by its host slug", async () => {
+  const { computer } = await coComputer();
+  for (const level of ["section", "edition", "work"] as const) {
+    const path = level === "section" ? ["1"] : undefined;
+    const viaHost = await computer.similar({
+      author: "bell-dee",
+      work: "corr",
+      level,
+      path,
+    });
+    assert(viaHost.found, `similar at the ${level} level`);
+    // The target's own work is excluded, however its author is named.
+    assert(viaHost.results.every((r) => r.work !== "corr"));
+    const viaBell = await computer.similar({
+      author: "bell",
+      work: "corr",
+      level,
+      path,
+    });
+    assertEquals(viaHost.results, viaBell.results);
+
+    const mix = await computer.topicMix({
+      author: "bell-dee",
+      work: "corr",
+      level,
+      path,
+    });
+    assert(mix.found, `topicMix at the ${level} level`);
+  }
+});

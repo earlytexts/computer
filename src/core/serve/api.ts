@@ -898,7 +898,7 @@ export const similarResponse = async (
 
   // No stored ranking means the target carries no indexed text.
   const ranked = await similarStore.ranked(
-    similarKey(level, params.author, target.index, sectionPath.join("/")),
+    similarKey(level, target.index, sectionPath.join("/")),
     limit,
   );
   if (ranked === undefined) return notFound;

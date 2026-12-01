@@ -385,11 +385,10 @@ const topicColumns = (
 
 /**
  * Rank every similarity target in advance (see text/similar.ts): each section,
- * each edition, and each canonical edition as its whole work, once per author
- * of the edition (the excluded "own work" is matched by author). A target
- * whose documents carry no indexed text gets no entry, which the serve side
- * reads as not found. Each target scans every candidate's non-zeros once, so
- * the whole pass is O(targets × non-zeros): seconds, at build time.
+ * each edition, and each canonical edition as its whole work. A target whose
+ * documents carry no indexed text gets no entry, which the serve side reads
+ * as not found. Each target scans every candidate's non-zeros once, so the
+ * whole pass is O(targets × non-zeros): seconds, at build time.
  *
  * The section titles come from each document's first unit, the same unit that
  * named the document in buildDtm.
@@ -414,11 +413,11 @@ export const buildSimilarity = (
   // The candidate groups depend only on the level and the excluded work, so
   // they are shared by every target of that work.
   const candidates = new Map<string, ReturnType<typeof similarCandidates>>();
-  const candidatesFor = (level: SimilarLevel, author: string, work: string) => {
-    const key = `${level}\t${author}\t${work}`;
+  const candidatesFor = (level: SimilarLevel, target: EditionRef) => {
+    const key = `${level}\t${target.hostSlug}\t${target.work}`;
     let found = candidates.get(key);
     if (found === undefined) {
-      found = similarCandidates(dtm.docs, editions, level, author, work);
+      found = similarCandidates(dtm.docs, editions, level, target);
       candidates.set(key, found);
     }
     return found;
@@ -429,19 +428,14 @@ export const buildSimilarity = (
   const hasText = (d: number) => dtm.rowPtr[d] < dtm.rowPtr[d + 1];
   const rank = (
     level: SimilarLevel,
-    author: string,
     edition: number,
     sectionKey: string,
     rows: number[],
   ) => {
     if (!rows.some(hasText)) return;
-    const { groupDocs, firstDoc } = candidatesFor(
-      level,
-      author,
-      editions[edition].work,
-    );
+    const { groupDocs, firstDoc } = candidatesFor(level, editions[edition]);
     const ranked = similar(dtm, rows, groupDocs, { limit: MAX_SIMILAR });
-    targets[similarKey(level, author, edition, sectionKey)] = [
+    targets[similarKey(level, edition, sectionKey)] = [
       pairs.length / 2,
       ranked.length,
     ];
@@ -452,13 +446,9 @@ export const buildSimilarity = (
 
   editions.forEach((ref, e) => {
     const rows = editionDocs[e];
-    for (const author of ref.authors) {
-      for (const d of rows) {
-        rank("section", author, e, dtm.docs[d].sectionPath, [d]);
-      }
-      rank("edition", author, e, "", rows);
-      if (ref.canonical) rank("work", author, e, "", rows);
-    }
+    for (const d of rows) rank("section", e, dtm.docs[d].sectionPath, [d]);
+    rank("edition", e, "", rows);
+    if (ref.canonical) rank("work", e, "", rows);
   });
   return { docs, targets, pairs: Uint32Array.from(pairs) };
 };
