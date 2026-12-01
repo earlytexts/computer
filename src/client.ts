@@ -11,6 +11,9 @@
  * computer's `/authors/:author/...` routes. A single-author site can wrap this
  * with its own author-scoped facade.
  *
+ * Requests go through the global `fetch` unless the caller supplies its own
+ * (a Worker's service binding; see ComputerFetch).
+ *
  * The catalogue rarely changes (only on a computer redeploy), so it is cached per
  * base URL for a minute to spare one round-trip per page view.
  */
@@ -60,14 +63,23 @@ export const computerUnavailable = (detail: string): Error =>
 export const isComputerUnavailable = (error: unknown): boolean =>
   error instanceof Error && "computerUnavailable" in error;
 
+/**
+ * The `fetch` the client sends its requests through. A Worker passes its
+ * service binding's (`env.COMPUTER.fetch`, bound), so the call goes straight to
+ * the computer Worker rather than out over the internet; everyone else omits it
+ * and gets the global `fetch` (looked up per request, not captured).
+ */
+export type ComputerFetch = (url: URL, init: RequestInit) => Promise<Response>;
+
 export const computerClient = (
   baseUrl: string,
   clientIp?: string,
+  fetcher?: ComputerFetch,
 ): Computer => {
   const get = async <T>(path: string): Promise<T | undefined> => {
     let response: Response;
     try {
-      response = await fetch(new URL(path, baseUrl), {
+      response = await (fetcher ?? fetch)(new URL(path, baseUrl), {
         headers: clientIp === undefined ? {} : { "x-forwarded-for": clientIp },
       });
     } catch (error) {

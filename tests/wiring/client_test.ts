@@ -206,6 +206,31 @@ Deno.test("client: the forwarded client IP is sent only when given", async () =>
   });
 });
 
+Deno.test("client: a given fetch is used instead of the global one", async () => {
+  // A Worker passes its service binding's fetch, so the call never leaves
+  // Cloudflare; the global fetch must not be touched.
+  const seen: { url: string; ip: string | null }[] = [];
+  const binding = ((input, init) => {
+    seen.push({
+      url: String(input),
+      ip: new Headers(init?.headers).get("x-forwarded-for"),
+    });
+    return Promise.resolve(Response.json({ authors: [], works: 0 }));
+  }) as typeof fetch;
+  const global = (() => {
+    throw new Error("the global fetch was called");
+  }) as typeof fetch;
+
+  await withFetch(global, async () => {
+    const client = computerClient("http://bound.test", "203.0.113.9", binding);
+    await client.catalogue();
+  });
+  assertEquals(seen, [{
+    url: "http://bound.test/catalogue",
+    ip: "203.0.113.9",
+  }]);
+});
+
 Deno.test("client: the catalogue is cached per base URL until it expires", async () => {
   let calls = 0;
   const counting = (() => {
