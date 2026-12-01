@@ -95,6 +95,49 @@ Deno.test("limit caps the number of items returned", async () => {
   assert(response.results.length <= 1);
 });
 
+Deno.test("a smaller limit is the head of a larger one, at every level", async () => {
+  // Rankings are stored to the maximum limit at build time and sliced per
+  // request, so any limit must agree with the head of the longest list.
+  const computer = await testComputer();
+  const targets = [
+    { author: "test", work: "tw", path: ["1"] },
+    { author: "test", work: "tw", level: "edition" as const },
+    { author: "test", work: "tw", level: "work" as const },
+  ];
+  for (const target of targets) {
+    const all = await computer.similar({ ...target, limit: 200 });
+    assert(all.results.length > 1);
+    const head = await computer.similar({ ...target, limit: 1 });
+    assertEquals(head.results, all.results.slice(0, 1));
+    assertEquals(head.total, 1);
+  }
+});
+
+Deno.test("a named edition is a target of its own", async () => {
+  const computer = await testComputer();
+  const named = await computer.similar({
+    author: "test",
+    work: "tw",
+    edition: "1750",
+  });
+  assertEquals(named.edition, "1750");
+  assert(named.found);
+  const canonical = await computer.similar({ author: "test", work: "tw" });
+  assertEquals(canonical.edition, "1760");
+  // The work level always takes the canonical printing, whatever is named.
+  const work = await computer.similar({
+    author: "test",
+    work: "tw",
+    edition: "1750",
+    level: "work",
+  });
+  assertEquals(
+    work.results,
+    (await computer.similar({ author: "test", work: "tw", level: "work" }))
+      .results,
+  );
+});
+
 Deno.test("a missing target is reported as not found", async () => {
   const computer = await testComputer();
   const unknownWork = await computer.similar({ author: "test", work: "nope" });

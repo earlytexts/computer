@@ -166,8 +166,8 @@ core.
   units for the reading routes, plus the vocabulary and the postings for search
   and the statistics; the primary postings are read by byte range per surface,
   never whole except for the corpus-wide tallies, which a deployment can turn
-  off), `store.ts` (lazy block, token-stream, DTM, and topic-model reads — the
-  block-store and token-store LRUs and byte-range reads and the cached
+  off), `store.ts` (lazy block, token-stream, similarity, and topic-model reads
+  — the block-store and token-store LRUs and byte-range reads and the cached
   document-term matrix and topic model, over `Blobs` — and catalogue lookups),
   `api.ts` (pure response builders), and `localComputer.ts` (the in-process
   `Computer`, awaiting only the tables each method needs).
@@ -247,18 +247,19 @@ imports neither `io.ts` nor anything else that needs Deno or node compat.
   (pre-correction) text, covering only the units that carry editorial markup, so
   an `original` search reads those units from the overlay instead of the
   primary.
-- `dtm.bin` + `dtm.json` — the document-term matrix: one sparse row per
-  (edition, section) document of TF-IDF weights over lemma columns, stored CSR
-  (row pointers, column ids, L2-normalised Float32 values) with the row/column
-  labels and non-zero count in the JSON sidecar. The substrate for the vector
-  routes — the `/similar` route and the topic model both read it; like
-  `tokens.bin` it is read lazily by those routes, not loaded into memory at
-  boot.
-- `topics.bin` + `topics.json` — the topic model (NMF over the DTM): the
-  document-topic mix as a dense Float32 matrix (one row per DTM document, each
-  summing to 1), with the topic count, the document row labels, and each topic's
-  top terms in the JSON sidecar. Trained at build time and read lazily by the
-  `/topics` and `/topics/mix` routes.
+- `similar.bin` + `similar.json` — every `/similar` answer, ranked in advance.
+  The build forms the document-term matrix (one sparse row per (edition,
+  section) document of L2-normalised TF-IDF weights over lemmas; kept in memory,
+  not written) and, for every target (each section, each edition, each work, per
+  author), stores its top 200 neighbours as (document, score × 10,000) Uint32
+  pairs. The JSON sidecar labels the documents and maps each target to its rows.
+  A request reads the sidecar once, then only the rows it returns, by range;
+  slicing the stored ranking equals ranking afresh, because the order is total.
+- `topics.bin` + `topics.json` — the topic model (NMF over the document-term
+  matrix): the document-topic mix as a dense Float32 matrix (one row per DTM
+  document, each summing to 1), with the topic count, the document row labels,
+  and each topic's top terms in the JSON sidecar. Trained at build time and read
+  lazily by the `/topics` and `/topics/mix` routes.
 - `editions/<author>/<work>/<edition>/blocks.jsonl` + `text.txt` + `tokens.bin`
   — each compiled block as a JSON line (search hits are read back by byte
   range), the extracted plain text of every block, and the token stream as

@@ -8,7 +8,11 @@
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { ARTEFACT_FILES } from "../../src/core/artefacts.ts";
+import {
+  ARTEFACT_FILES,
+  SIMILAR_BIN,
+  SIMILAR_JSON,
+} from "../../src/core/artefacts.ts";
 import { type Blobs, memoryBlobs } from "../../src/core/blobs.ts";
 import { serveComputer } from "../../src/core/mod.ts";
 import { UnavailableError } from "../../src/types.ts";
@@ -81,11 +85,20 @@ Deno.test("the vector routes read the manifest and their own model, not the inde
   assertEquals(topics.keys.has(ARTEFACT_FILES.units), false);
   for (const key of analysisOnly) assertEquals(topics.keys.has(key), false);
 
+  // Similarity is precomputed at build time: a request reads the manifest and
+  // the similarity index, then one range of the ranked results. Neither the
+  // unit table nor the DTM (nor the topic model) is read.
   const similar = await recording();
   const similarComputer = serveComputer(similar.blobs);
-  await similarComputer.similar({ ...target, level: "section", path: ["1"] });
-  assertEquals(similar.keys.has(ARTEFACT_FILES.units), true);
-  for (const key of analysisOnly) assertEquals(similar.keys.has(key), false);
+  for (const level of ["section", "edition", "work"] as const) {
+    const path = level === "section" ? ["1"] : undefined;
+    assert((await similarComputer.similar({ ...target, level, path })).found);
+  }
+  assertEquals([...similar.keys].sort(), [
+    ARTEFACT_FILES.manifest,
+    SIMILAR_BIN,
+    SIMILAR_JSON,
+  ]);
 });
 
 Deno.test("without the whole index, search works and the corpus-wide tallies are unavailable", async () => {

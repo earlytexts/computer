@@ -1,14 +1,19 @@
 /**
- * The document-term matrix artefact (item 2 of the roadmap): the TF-IDF
- * substrate the similarity and topic routes will read. No route consumes it yet,
- * so it is exercised at the artefact level — the in-memory build output, and the
- * codec round-trip through the serialized files (parseDtm) — pinning the shape
- * the vector work depends on: rows are (edition, section) documents, columns are
- * lemmas, and every row is an L2-normalised sparse vector in CSR form.
+ * The document-term matrix (item 2 of the roadmap): the TF-IDF substrate the
+ * build ranks similarity from and trains the topic model on. It lives only in
+ * the build's memory, so it is exercised at that level, pinning the shape the
+ * vector work depends on: rows are (edition, section) documents, columns are
+ * lemmas, and every row is an L2-normalised sparse vector in CSR form. The
+ * similarity artefact derived from it is checked here too.
  */
 
 import { assert, assertAlmostEquals, assertEquals } from "@std/assert";
-import { DTM_BIN, DTM_JSON, parseDtm } from "../../src/core/artefacts.ts";
+import {
+  SIMILAR_BIN,
+  SIMILAR_JSON,
+  uint32s,
+} from "../../src/core/artefacts.ts";
+import { MAX_SIMILAR } from "../../src/core/text/mod.ts";
 import { testData } from "../helpers.ts";
 
 Deno.test("the DTM has one row per (edition, section) document", async () => {
@@ -65,12 +70,34 @@ Deno.test("columns are citation-form lemmas of the edited text", async () => {
   assert(dtm.lemmas.includes("connection"));
 });
 
-Deno.test("the DTM round-trips through its serialized files", async () => {
+Deno.test("the similarity artefact holds a capped ranking per target and round-trips", async () => {
   const { built, files } = await testData();
-  const restored = parseDtm(files.get(DTM_JSON)!, files.get(DTM_BIN)!);
-  assertEquals(restored.docs, built.dtm.docs);
-  assertEquals(restored.lemmas, built.dtm.lemmas);
-  assertEquals(restored.rowPtr, built.dtm.rowPtr);
-  assertEquals(restored.cols, built.dtm.cols);
-  assertEquals(restored.vals, built.dtm.vals);
+  const { similarity, dtm } = built;
+  // One labelled document per DTM row, in the same order.
+  assertEquals(
+    similarity.docs.map(({ edition, sectionPath }) => ({
+      edition,
+      sectionPath,
+    })),
+    dtm.docs,
+  );
+  // The targets' rows tile the pairs array, each ranking capped at the maximum
+  // and pointing at real documents.
+  let next = 0;
+  for (const [start, count] of Object.values(similarity.targets)) {
+    assertEquals(start, next);
+    assert(count <= MAX_SIMILAR);
+    next += count;
+  }
+  assertEquals(similarity.pairs.length, next * 2);
+  for (let i = 0; i < similarity.pairs.length; i += 2) {
+    assert(similarity.pairs[i] < dtm.docs.length);
+    assert(similarity.pairs[i + 1] > 0 && similarity.pairs[i + 1] <= 10000);
+  }
+  // The serialized files carry exactly the built artefact.
+  assertEquals(
+    JSON.parse(new TextDecoder().decode(files.get(SIMILAR_JSON)!)),
+    { docs: similarity.docs, targets: similarity.targets },
+  );
+  assertEquals(uint32s(files.get(SIMILAR_BIN)!), similarity.pairs);
 });

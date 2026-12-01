@@ -56,7 +56,14 @@ export type {
 } from "./collocations.ts";
 
 /* similarity (cosine over the TF-IDF document vectors) */
-export { similar } from "./similar.ts";
+export {
+  MAX_SIMILAR,
+  resolveTargetEdition,
+  similar,
+  similarCandidates,
+  similarKey,
+  targetDocs,
+} from "./similar.ts";
 export type { SimilarOptions, SimilarRow } from "./similar.ts";
 
 /* topic models (aggregating the NMF document-topic mix) */

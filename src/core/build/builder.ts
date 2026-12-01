@@ -22,11 +22,20 @@ import {
   sectionTree,
   type Work,
 } from "./catalogue.ts";
-import type { AuthorMeta, EditionMeta, WorkMeta } from "../../types.ts";
+import type {
+  AuthorMeta,
+  EditionMeta,
+  SimilarLevel,
+  WorkMeta,
+} from "../../types.ts";
 import {
   extractText,
   hasEditorial,
+  MAX_SIMILAR,
   resolveTokenReadings,
+  similar,
+  similarCandidates,
+  similarKey,
   surfaceReadings,
   tokenize,
 } from "../text/mod.ts";
@@ -43,6 +52,7 @@ import {
   type Postings,
   READING_EXEMPT,
   readingOf,
+  type Similarity,
   type SkeletonSection,
   type Topics,
   type TopicTerm,
@@ -371,6 +381,86 @@ const topicColumns = (
     cols: Uint32Array.from(keptCols),
     vals: Float32Array.from(keptVals),
   };
+};
+
+/**
+ * Rank every similarity target in advance (see text/similar.ts): each section,
+ * each edition, and each canonical edition as its whole work, once per author
+ * of the edition (the excluded "own work" is matched by author). A target
+ * whose documents carry no indexed text gets no entry, which the serve side
+ * reads as not found. Each target scans every candidate's non-zeros once, so
+ * the whole pass is O(targets × non-zeros): seconds, at build time.
+ *
+ * The section titles come from each document's first unit, the same unit that
+ * named the document in buildDtm.
+ */
+export const buildSimilarity = (
+  dtm: Dtm,
+  editions: EditionRef[],
+  units: UnitTable,
+): Similarity => {
+  const titleOf = new Map<string, string>();
+  for (let u = 0; u < units.edition.length; u++) {
+    const key = `${units.edition[u]}\t${units.sectionPath[u]}`;
+    if (!titleOf.has(key)) titleOf.set(key, units.sectionTitle[u]);
+  }
+  const docs = dtm.docs.map((doc) => ({
+    ...doc,
+    title: titleOf.get(`${doc.edition}\t${doc.sectionPath}`)!,
+  }));
+  const editionDocs: number[][] = editions.map(() => []);
+  dtm.docs.forEach((doc, d) => editionDocs[doc.edition].push(d));
+
+  // The candidate groups depend only on the level and the excluded work, so
+  // they are shared by every target of that work.
+  const candidates = new Map<string, ReturnType<typeof similarCandidates>>();
+  const candidatesFor = (level: SimilarLevel, author: string, work: string) => {
+    const key = `${level}\t${author}\t${work}`;
+    let found = candidates.get(key);
+    if (found === undefined) {
+      found = similarCandidates(dtm.docs, editions, level, author, work);
+      candidates.set(key, found);
+    }
+    return found;
+  };
+
+  const targets: Similarity["targets"] = {};
+  const pairs: number[] = [];
+  const hasText = (d: number) => dtm.rowPtr[d] < dtm.rowPtr[d + 1];
+  const rank = (
+    level: SimilarLevel,
+    author: string,
+    edition: number,
+    sectionKey: string,
+    rows: number[],
+  ) => {
+    if (!rows.some(hasText)) return;
+    const { groupDocs, firstDoc } = candidatesFor(
+      level,
+      author,
+      editions[edition].work,
+    );
+    const ranked = similar(dtm, rows, groupDocs, { limit: MAX_SIMILAR });
+    targets[similarKey(level, author, edition, sectionKey)] = [
+      pairs.length / 2,
+      ranked.length,
+    ];
+    for (const row of ranked) {
+      pairs.push(firstDoc[row.group], Math.round(row.score * 10000));
+    }
+  };
+
+  editions.forEach((ref, e) => {
+    const rows = editionDocs[e];
+    for (const author of ref.authors) {
+      for (const d of rows) {
+        rank("section", author, e, dtm.docs[d].sectionPath, [d]);
+      }
+      rank("edition", author, e, "", rows);
+      if (ref.canonical) rank("work", author, e, "", rows);
+    }
+  });
+  return { docs, targets, pairs: Uint32Array.from(pairs) };
 };
 
 /**
@@ -901,6 +991,7 @@ export const buildArtefacts = (
     affectedUnits,
     editions,
     dtm,
+    similarity: buildSimilarity(dtm, editionRefs, units),
     topics: buildTopics(dtm),
   };
 };

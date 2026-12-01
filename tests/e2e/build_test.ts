@@ -38,8 +38,8 @@ Deno.test("build.ts compiles the corpus and writes artefacts", async () => {
         "catalogue.json",
         "vocab.json",
         "units.json",
-        "dtm.bin",
-        "dtm.json",
+        "similar.bin",
+        "similar.json",
         "topics.bin",
         "topics.json",
       ]

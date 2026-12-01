@@ -14,7 +14,7 @@ import type { CatalogueArtefact, WorkEntry } from "../artefacts.ts";
 import type { Blobs } from "../blobs.ts";
 import {
   createBlockStore,
-  createDtmStore,
+  createSimilarStore,
   createTokenStore,
   createTopicsStore,
   findAuthorEntry,
@@ -50,7 +50,7 @@ export const localComputer = (tables: Tables, blobs: Blobs): Computer => {
   const tokens = once(async () =>
     createTokenStore(await tables.reading(), blobs)
   );
-  const dtm = createDtmStore(blobs);
+  const similarStore = createSimilarStore(blobs);
   const topics = createTopicsStore(blobs);
   const hosts = once(async () => indexHosts(await tables.catalogue()));
 
@@ -160,7 +160,7 @@ export const localComputer = (tables: Tables, blobs: Blobs): Computer => {
     collocations: async (params) =>
       collocationsResponse(await tokens(), await tables.analysis(), params),
     similar: async (params) =>
-      similarResponse(dtm, await tables.reading(), params),
+      similarResponse(similarStore, await tables.manifest(), params),
     topics: async (params) =>
       topicsResponse(topics, await tables.manifest(), params),
     topicMix: async (params) =>

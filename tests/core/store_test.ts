@@ -1,5 +1,5 @@
 /**
- * The lazy block/token stores and the DTM/topic-model stores are the serve
+ * The lazy block/token stores and the similarity/topic-model stores are the serve
  * side's on-disk caches — the same kind of internal optimisation cache_test
  * pins. These tests own the two properties the rest of the suite never sees:
  * the per-edition LRU evicts once it passes its cap, and a missing large
@@ -7,10 +7,11 @@
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { SIMILAR_BIN, SIMILAR_JSON } from "../../src/core/artefacts.ts";
 import { memoryBlobs } from "../../src/core/blobs.ts";
 import {
   createBlockStore,
-  createDtmStore,
+  createSimilarStore,
   createTokenStore,
   createTopicsStore,
 } from "../../src/core/serve/store.ts";
@@ -51,9 +52,25 @@ Deno.test("the token store evicts the least-recently-used edition past its cap",
 /** Blobs that hold nothing — every read misses. */
 const emptyReader = memoryBlobs(() => new Map());
 
-Deno.test("a missing DTM artefact is reported, not a cryptic crash", async () => {
-  const dtm = createDtmStore(emptyReader);
-  await assertRejects(() => dtm.matrix(), Error, "DTM artefact is missing");
+Deno.test("a missing similarity artefact is reported, not a cryptic crash", async () => {
+  await assertRejects(
+    () => createSimilarStore(emptyReader).ranked("any", 1),
+    Error,
+    `artefact ${SIMILAR_JSON} is missing`,
+  );
+  // The index without its rows: a known target's read reports the rows file.
+  const { files } = await testData();
+  const indexOnly = memoryBlobs(() =>
+    new Map([[SIMILAR_JSON, files.get(SIMILAR_JSON)!]])
+  );
+  const key = Object.keys(
+    JSON.parse(new TextDecoder().decode(files.get(SIMILAR_JSON)!)).targets,
+  ).find((k) => k.startsWith("edition\t"))!;
+  await assertRejects(
+    () => createSimilarStore(indexOnly).ranked(key, 1),
+    Error,
+    `artefact ${SIMILAR_BIN} is missing`,
+  );
 });
 
 Deno.test("a missing topic-model artefact is reported, not a cryptic crash", async () => {

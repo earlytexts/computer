@@ -13,20 +13,22 @@ import type { Block } from "@earlytexts/markit";
 import {
   type AuthorEntry,
   type CatalogueArtefact,
-  type Dtm,
-  DTM_BIN,
-  DTM_JSON,
   editionDir,
   type EditionEntry,
-  parseDtm,
   parseTopics,
   type ReadingTables,
+  SIMILAR_BIN,
+  SIMILAR_JSON,
+  type SimilarDoc,
+  type SimilarIndex,
   type Topics,
   TOPICS_BIN,
   TOPICS_JSON,
+  uint32s,
   type WorkEntry,
 } from "../artefacts.ts";
 import type { Blobs } from "../blobs.ts";
+import { once } from "./tables.ts";
 
 /* --------------------------- block store ----------------------------- */
 
@@ -180,33 +182,57 @@ export const createTokenStore = (
   };
 };
 
-/* ---------------------------- DTM store ------------------------------ */
+/* -------------------------- similarity store ------------------------- */
 
 /**
- * Reads the document-term matrix for the similarity route. Like the tables in
- * tables.ts, the DTM is read on first use, exactly as tokens.bin is — it is large and only the vector
- * routes need it. The whole matrix is parsed once (via parseDtm) and cached for
- * the process: it is read-only and shared by every request, so there is nothing
- * to evict.
+ * Reads the build's precomputed similarity rankings. The index (similar.json:
+ * document labels and where each target's rows sit) is read once and kept;
+ * each request then reads only the rows it returns, by range from
+ * similar.bin.
  */
-export type DtmStore = {
-  /** The parsed DTM, read and cached on first call. */
-  matrix: () => Promise<Dtm>;
+export type SimilarStore = {
+  /**
+   * The first `limit` ranked rows of the target filed under `key`
+   * (`similarKey`), or undefined when the build stored none (the target is
+   * unknown or has no indexed text).
+   */
+  ranked: (
+    key: string,
+    limit: number,
+  ) => Promise<{ doc: SimilarDoc; score: number }[] | undefined>;
 };
 
-export const createDtmStore = (blobs: Blobs): DtmStore => {
-  let cached: Promise<Dtm> | undefined;
-  const load = async (): Promise<Dtm> => {
-    const [json, bin] = await Promise.all([
-      blobs.get(DTM_JSON),
-      blobs.get(DTM_BIN),
-    ]);
-    if (json === null || bin === null) {
-      throw new Error("DTM artefact is missing (rebuild the artefacts)");
-    }
-    return parseDtm(json, bin);
+export const createSimilarStore = (blobs: Blobs): SimilarStore => {
+  const index = once(async (): Promise<SimilarIndex> =>
+    JSON.parse(required(SIMILAR_JSON, await blobs.getText(SIMILAR_JSON)))
+  );
+  return {
+    ranked: async (key, limit) => {
+      const { docs, targets } = await index();
+      const entry = Object.hasOwn(targets, key) ? targets[key] : undefined;
+      if (entry === undefined) return undefined;
+      const count = Math.min(entry[1], limit);
+      if (count === 0) return [];
+      const words = uint32s(
+        required(
+          SIMILAR_BIN,
+          await blobs.getRange(SIMILAR_BIN, entry[0] * 8, count * 8),
+        ),
+      );
+      return Array.from({ length: count }, (_, i) => ({
+        doc: docs[words[2 * i]],
+        score: words[2 * i + 1] / 10000,
+      }));
+    },
   };
-  return { matrix: () => cached ??= load() };
+};
+
+/** Bytes (or text) that must exist: a missing artefact is a broken build. */
+const required = <T>(key: string, value: T | null): T => {
+  if (value === null) {
+    throw new Error(`artefact ${key} is missing (rebuild the artefacts)`);
+  }
+  return value;
 };
 
 /* --------------------------- topics store ---------------------------- */

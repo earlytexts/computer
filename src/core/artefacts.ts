@@ -33,21 +33,20 @@
  *   overlay.json     { affectedUnits }: the units the overlay covers, so an
  *                    original search reads them from the overlay instead of
  *                    the (edited) primary
- *   dtm.bin          the document-term matrix: one sparse row per (edition,
- *                    section) document of TF-IDF weights over lemma columns, in
- *                    CSR form (row pointers, then column ids, then L2-normalised
- *                    Float32 values). Built here as the substrate for the vector
- *                    routes (similarity, topics); like tokens.bin it is read
- *                    lazily by those routes, not loaded at boot
- *   dtm.json         the DTM's row labels (each document's edition index and
- *                    section path), its column labels (the lemmas), and the
- *                    non-zero count, so dtm.bin can be sliced back into arrays
+ *   similar.bin      every similarity target's ranked neighbours, precomputed
+ *                    from the document-term matrix (TF-IDF over lemmas, one
+ *                    row per (edition, section) document; built in memory,
+ *                    not written): per target, up to MAX_SIMILAR (document,
+ *                    score × 10,000) Uint32 pairs, read by range
+ *   similar.json     the similarity index: each document's edition index,
+ *                    section path and title, and per target key where its
+ *                    rows start in similar.bin and how many there are
  *   topics.bin       the topic model's document-topic matrix: one dense row per
  *                    DTM document of its mix over the K topics (Float32, each row
  *                    summing to 1, or 0 for an empty document). Trained at build
  *                    time (NMF over the DTM); read lazily by the topic routes
  *   topics.json      the topic model's metadata: the topic count K, the document
- *                    row labels (same order as dtm.json's), and per topic its
+ *                    row labels (the DTM's documents, in order), and per topic its
  *                    highest-weight lemmas (the topic-term distribution)
  *   editions/<author>/<work>/<edition>/
  *     blocks.jsonl   one compiled block per line, in unit order (units.json
@@ -82,9 +81,10 @@ export const VOCAB_VERSION = 3;
  * directory built before the change is treated as stale and rebuilt. The DTM
  * (dtm.bin/dtm.json) landing took this to 1; the topic model (topics.bin/
  * topics.json) to 2; the borrowed-members field on EditionRef to 3; the
- * per-posting resolved-reading column in postings.bin to 4.
+ * per-posting resolved-reading column in postings.bin to 4; precomputed
+ * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5.
  */
-export const ARTEFACT_VERSION = 4;
+export const ARTEFACT_VERSION = 5;
 export const PIPELINE_VERSION =
   `x${EXTRACTION_VERSION}.t${TOKENIZER_VERSION}.v${VOCAB_VERSION}.a${ARTEFACT_VERSION}`;
 
@@ -145,17 +145,18 @@ export const ARTEFACT_FILES = {
 } as const;
 
 /**
- * The DTM artefact files. Kept out of ARTEFACT_FILES on purpose: those are the
- * tables every query route reads (serve/tables.ts), whereas the
- * DTM is written at build time and read lazily by the vector routes (item 3/4),
- * exactly as tokens.bin is. The codec (de)serializes it through parseDtm.
+ * The similarity artefact files: every target's ranked neighbours, precomputed
+ * at build time from the DTM (which is not itself written out; nothing serves
+ * it). Kept out of ARTEFACT_FILES like tokens.bin: read lazily by `/similar`
+ * alone. similar.json holds the document labels and the target index;
+ * similar.bin the ranked (document, score) pairs, read by range.
  */
-export const DTM_BIN = "dtm.bin";
-export const DTM_JSON = "dtm.json";
+export const SIMILAR_BIN = "similar.bin";
+export const SIMILAR_JSON = "similar.json";
 
 /**
  * The topic-model artefact files, kept out of ARTEFACT_FILES for the same reason
- * the DTM is: they are trained at build time and read lazily by the topic routes
+ * the similarity files are: they are trained at build time and read lazily by the topic routes
  * (item 4), not loaded into memory at boot. The codec (de)serializes them through
  * parseTopics.
  */
@@ -351,6 +352,25 @@ export type DocRef = {
   sectionPath: string;
 };
 
+/** A similarity document: its DTM row's (edition, section) and section title. */
+export type SimilarDoc = DocRef & { title: string };
+
+/**
+ * Every similarity target's ranking, precomputed by the build. `targets` maps a
+ * target's key (`similarKey`) to where its rows start in `pairs` (counted in
+ * rows) and how many there are; a target with no indexed text has no entry.
+ * Each row is two words: the result item's first document (an index into
+ * `docs`) and its score × 10,000 (scores are rounded to four places).
+ */
+export type Similarity = {
+  docs: SimilarDoc[];
+  targets: Record<string, [start: number, count: number]>;
+  pairs: Uint32Array;
+};
+
+/** The similarity index (similar.json): everything but the ranked rows. */
+export type SimilarIndex = Omit<Similarity, "pairs">;
+
 /**
  * The document-term matrix in compressed sparse row (CSR) form: rows are the
  * `docs`, columns the `lemmas`, values L2-normalised TF-IDF weights (so cosine
@@ -423,6 +443,8 @@ export type Artefacts = {
   editions: BuiltEdition[];
   /** Document-term matrix (TF-IDF), the substrate for similarity and topics. */
   dtm: Dtm;
+  /** Every similarity target's ranked neighbours, from the DTM. */
+  similarity: Similarity;
   /** Topic model (NMF over the DTM): topic-term and document-topic factors. */
   topics: Topics;
 };
@@ -515,14 +537,11 @@ export const serializeArtefacts = (artefacts: Artefacts): ArtefactFiles => {
   );
   const json = (value: unknown, pretty = false): Uint8Array =>
     encoder.encode(JSON.stringify(value, null, pretty ? 2 : undefined));
-  const { dtm } = artefacts;
+  const { similarity } = artefacts;
+  files.set(SIMILAR_BIN, asBytes(similarity.pairs));
   files.set(
-    DTM_BIN,
-    concat([asBytes(dtm.rowPtr), asBytes(dtm.cols), asBytes(dtm.vals)]),
-  );
-  files.set(
-    DTM_JSON,
-    json({ docs: dtm.docs, lemmas: dtm.lemmas, nnz: dtm.cols.length }),
+    SIMILAR_JSON,
+    json({ docs: similarity.docs, targets: similarity.targets }),
   );
   const { topics } = artefacts;
   files.set(TOPICS_BIN, asBytes(topics.mix));
@@ -684,38 +703,9 @@ export const bucketSurfaces = (
 };
 
 /**
- * Reconstruct the DTM from its two files (the bytes of dtm.json and dtm.bin).
- * The inverse of the DTM half of serializeArtefacts. Read lazily by the vector
- * routes (similarity, topics) — not by the tables loader, which reads only what the
- * search/text routes need. The typed-array views borrow `bin`'s buffer, so it
- * must be 4-byte aligned (a whole-file read is).
- */
-export const parseDtm = (json: Uint8Array, bin: Uint8Array): Dtm => {
-  const meta = JSON.parse(decoder.decode(json)) as {
-    docs: DocRef[];
-    lemmas: string[];
-    nnz: number;
-  };
-  const nDocs = meta.docs.length;
-  const nnz = meta.nnz;
-  const words = new Uint32Array(bin.buffer, bin.byteOffset, nDocs + 1 + nnz);
-  return {
-    docs: meta.docs,
-    lemmas: meta.lemmas,
-    rowPtr: words.subarray(0, nDocs + 1),
-    cols: words.subarray(nDocs + 1, nDocs + 1 + nnz),
-    vals: new Float32Array(
-      bin.buffer,
-      bin.byteOffset + (nDocs + 1 + nnz) * 4,
-      nnz,
-    ),
-  };
-};
-
-/**
  * Reconstruct the topic model from its two files (the bytes of topics.json and
  * topics.bin). The inverse of the topics half of serializeArtefacts. Read lazily
- * by the topic routes, like parseDtm. The Float32 view borrows `bin`'s buffer, so
+ * by the topic routes. The Float32 view borrows `bin`'s buffer, so
  * it must be 4-byte aligned (a whole-file read is).
  */
 export const parseTopics = (json: Uint8Array, bin: Uint8Array): Topics => {

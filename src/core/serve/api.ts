@@ -11,7 +11,6 @@ import type {
   CatalogueArtefact,
   EditionEntry,
   Manifest,
-  ReadingTables,
   ServeArtefacts,
   SkeletonSection,
   WorkEntry,
@@ -33,23 +32,26 @@ import {
   lineParts,
   type MatchLevel,
   matchRanges,
+  MAX_SIMILAR,
   occurrences,
   parseQuery,
   REFERENCE,
   resolveBlock,
+  resolveTargetEdition,
   scopeEditions,
   search,
   type SearchOptions,
-  similar,
+  similarKey,
   type Sort,
   surfaceIds,
   TARGET,
+  targetDocs,
   tokenize,
 } from "../text/mod.ts";
 import {
   type BlockStore,
-  type DtmStore,
   findEditionEntry,
+  type SimilarStore,
   type TokenStore,
   type TopicsStore,
 } from "./store.ts";
@@ -840,7 +842,6 @@ export const collocationsResponse = async (
 
 /* ------------------------------ similar ------------------------------ */
 
-const MAX_SIMILAR = 200;
 const DEFAULT_SIMILAR = 20;
 
 const parseLevel = (
@@ -849,62 +850,18 @@ const parseLevel = (
 ): SimilarLevel => level ?? (hasPath ? "section" : "edition");
 
 /**
- * Resolve a similarity/topic target's edition: the named printing, or the work's
- * canonical edition when omitted (the work level always takes the canonical
- * printing). Returns the edition's manifest index and its year slug, or undefined
- * when the author/work/edition is absent. Shared by `similar` and `topicMix`.
- */
-const resolveTargetEdition = (
-  manifest: Manifest,
-  author: string,
-  work: string,
-  level: SimilarLevel,
-  edition?: string,
-): { index: number; slug: string } | undefined => {
-  const want = level === "work" ? undefined : edition;
-  const index = manifest.editions.findIndex((ref) =>
-    ref.authors.includes(author) && ref.work === work &&
-    (want === undefined ? ref.canonical : ref.edition === want)
-  );
-  return index === -1
-    ? undefined
-    : { index, slug: manifest.editions[index].edition };
-};
-
-/**
- * The document rows making up a target: the one matching section at the section
- * level, or every section of the target edition at the edition/work level (the
- * caller aggregates them). Works over either the DTM's or the topic model's docs.
- */
-const targetDocs = (
-  docs: ArrayLike<{ edition: number; sectionPath: string }>,
-  edition: number,
-  level: SimilarLevel,
-  sectionKey: string,
-): number[] => {
-  const rows: number[] = [];
-  for (let d = 0; d < docs.length; d++) {
-    if (docs[d].edition !== edition) continue;
-    if (level === "section" && docs[d].sectionPath !== sectionKey) continue;
-    rows.push(d);
-  }
-  return rows;
-};
-
-/**
  * Similarity: the corpus items most lexically like a target, by cosine over the
- * TF-IDF document vectors (the DTM artefact, read lazily here). The target is an
- * author/work, narrowed to an edition (canonical by default) and — at the section
- * level — a section path; coarser levels sum their constituent document rows. The
- * result universe is the canonical editions (one printing per work, as the other
- * routes default), with the target's own work excluded, so the answer is "what
- * ELSE in the corpus reads like this". Pure scoring lives in `similar`; here we
- * resolve the target's rows, partition the universe into candidate items, and
- * label the ranked rows.
+ * TF-IDF document vectors. The target is an author/work, narrowed to an edition
+ * (canonical by default) and — at the section level — a section path; coarser
+ * levels sum their constituent document rows. The result universe is the
+ * canonical editions (one printing per work, as the other routes default), with
+ * the target's own work excluded, so the answer is "what ELSE in the corpus
+ * reads like this". The build ranks every target in advance (buildSimilarity);
+ * here we resolve the target, read the head of its ranking, and label the rows.
  */
 export const similarResponse = async (
-  dtmStore: DtmStore,
-  artefacts: ReadingTables,
+  similarStore: SimilarStore,
+  manifest: Manifest,
   params: SimilarParams,
 ): Promise<SimilarResponse> => {
   const requestPath = params.path ?? [];
@@ -928,12 +885,10 @@ export const similarResponse = async (
   };
   if (params.author === undefined || params.work === undefined) return notFound;
 
-  const { manifest, units } = artefacts;
-  // Resolve the target edition (the named one, or the canonical default), then
-  // its document rows; the work level takes the canonical printing as the result
-  // universe does.
+  // Resolve the target edition (the named one, or the canonical default); the
+  // work level takes the canonical printing as the result universe does.
   const target = resolveTargetEdition(
-    manifest,
+    manifest.editions,
     params.author,
     params.work,
     level,
@@ -941,71 +896,29 @@ export const similarResponse = async (
   );
   if (target === undefined) return notFound;
 
-  const dtm = await dtmStore.matrix();
-  const docs = targetDocs(dtm.docs, target.index, level, sectionPath.join("/"));
-  // Found only if the target carries indexed text (a non-empty vector).
-  const found = docs.some((d) => dtm.rowPtr[d] < dtm.rowPtr[d + 1]);
-  if (!found) return notFound;
+  // No stored ranking means the target carries no indexed text.
+  const ranked = await similarStore.ranked(
+    similarKey(level, params.author, target.index, sectionPath.join("/")),
+    limit,
+  );
+  if (ranked === undefined) return notFound;
 
-  // Section titles, for labelling section-level results.
-  const titleOf = new Map<string, string>();
-  if (level === "section") {
-    for (let u = 0; u < units.edition.length; u++) {
-      const key = `${units.edition[u]}\t${units.sectionPath[u]}`;
-      if (!titleOf.has(key)) titleOf.set(key, units.sectionTitle[u]);
-    }
-  }
-
-  // Candidate items: documents of the canonical editions (the result universe),
-  // minus the target work, grouped at the chosen level. `labels` runs parallel
-  // to `groupDocs`; the pure scorer returns group indices into both.
-  const groupDocs: number[][] = [];
-  const labels: SimilarItem[] = [];
-  const groupOf = new Map<string, number>();
-  for (let d = 0; d < dtm.docs.length; d++) {
-    const ref = manifest.editions[dtm.docs[d].edition];
-    if (!ref.canonical) continue;
-    if (ref.authors.includes(params.author) && ref.work === params.work) {
-      continue;
-    }
-    const key = level === "work"
-      ? `${ref.hostSlug}/${ref.work}`
-      : level === "edition"
-      ? `${dtm.docs[d].edition}`
-      : `${d}`;
-    let g = groupOf.get(key);
-    if (g === undefined) {
-      g = groupDocs.length;
-      groupOf.set(key, g);
-      groupDocs.push([]);
-      const docPath = dtm.docs[d].sectionPath;
-      labels.push({
-        authors: ref.authors,
-        authorNames: ref.authorNames,
-        hostSlug: ref.hostSlug,
-        work: ref.work,
-        workBreadcrumb: ref.workBreadcrumb,
-        edition: level === "work" ? null : ref.edition,
-        sectionPath: level === "section"
-          ? (docPath === "" ? [] : docPath.split("/"))
-          : [],
-        // Every section has a unit, and titleOf is keyed off those units, so a
-        // section-level doc always has a title (the builder falls back to the
-        // section id when none is given).
-        sectionTitle: level === "section"
-          ? titleOf.get(`${dtm.docs[d].edition}\t${docPath}`)!
-          : null,
-        score: 0,
-      });
-    }
-    groupDocs[g].push(d);
-  }
-
-  const ranked = similar(dtm, docs, groupDocs, { limit });
-  const results = ranked.map((row) => ({
-    ...labels[row.group],
-    score: row.score,
-  }));
+  const results = ranked.map(({ doc, score }): SimilarItem => {
+    const ref = manifest.editions[doc.edition];
+    return {
+      authors: ref.authors,
+      authorNames: ref.authorNames,
+      hostSlug: ref.hostSlug,
+      work: ref.work,
+      workBreadcrumb: ref.workBreadcrumb,
+      edition: level === "work" ? null : ref.edition,
+      sectionPath: level === "section" && doc.sectionPath !== ""
+        ? doc.sectionPath.split("/")
+        : [],
+      sectionTitle: level === "section" ? doc.title : null,
+      score,
+    };
+  });
   return {
     level,
     author: params.author,
@@ -1148,7 +1061,7 @@ export const topicMixResponse = async (
   if (params.author === undefined || params.work === undefined) return notFound;
 
   const target = resolveTargetEdition(
-    manifest,
+    manifest.editions,
     params.author,
     params.work,
     level,
