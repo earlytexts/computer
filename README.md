@@ -109,6 +109,19 @@ noticing. Reads return `undefined` for a 404 (the caller renders its own
 not-found page) and throw for anything else; `isComputerUnavailable` tells "the
 computer could not serve us" apart from a bug on our side.
 
+Two optional arguments follow the base URL: the visitor's IP, forwarded as
+`x-forwarded-for` so the computer rate-limits per visitor rather than per site,
+and a `fetch` to send requests through. A Cloudflare Worker passes its service
+binding's, so it reaches the computer Worker directly:
+
+```ts
+const computer = computerClient(
+  "https://api.earlytexts.org",
+  req.headers.get("cf-connecting-ip") ?? undefined,
+  (url, init) => env.COMPUTER.fetch(url, init),
+);
+```
+
 Only `src/client.ts` (the client) and `src/types.ts` (the wire contract) are
 published; the server and its build artefacts are not. See
 [src/types.ts](src/types.ts) for the full method surface and every response
