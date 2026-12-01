@@ -8,7 +8,8 @@
 
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { type Api, createHandler } from "../../src/server.ts";
-import { testComputer } from "../helpers.ts";
+import { openTestComputer, testComputer } from "../helpers.ts";
+import { spanCorpus } from "../corpus.ts";
 import type {
   CollocationsResponse,
   KeywordsResponse,
@@ -454,4 +455,23 @@ Deno.test("a non-positive rate disables limiting", async () => {
     assertEquals(response.status, 200);
     await response.body?.cancel();
   }
+});
+
+Deno.test("an edition named by a year span is addressable", async () => {
+  const { computer } = await openTestComputer(spanCorpus());
+  const handle = createHandler({ computer });
+  const get = async (path: string) =>
+    await (await handle(new Request(`http://localhost${path}`))).json();
+  // Each span (abbreviated or full) names its own edition, at every route.
+  for (const slug of ["1739-40", "1739-1740"]) {
+    assertEquals((await get(`/authors/span/w/${slug}`)).edition.slug, slug);
+    assertEquals(
+      (await get(`/authors/span/w/${slug}/full`)).edition.slug,
+      slug,
+    );
+    const section = await get(`/authors/span/w/${slug}/1`);
+    assertEquals([section.edition.slug, section.section.path], [slug, ["1"]]);
+  }
+  // A path without one still addresses the canonical edition.
+  assertEquals((await get("/authors/span/w/1")).edition.slug, "1745");
 });

@@ -836,6 +836,33 @@ export const emptyCorpus = (): Record<string, string> =>
     })
     .build();
 
+/**
+ * A work whose editions are named by year spans as well as single years (the
+ * corpus allows `1739-40` and `1739-1740` beside `1742a`), the canonical one a
+ * plain year, so a span must be named in the URL to be reached.
+ */
+export const spanCorpus = (): Record<string, string> => {
+  const body = (word: string) =>
+    `## 1\n\n[metadata]\ntitle = "One"\nbreadcrumb = "One"\n\n{#1}\n${word} text.`;
+  const meta = {
+    imported: true,
+    title: "A Spanned Work",
+    breadcrumb: "Spanned",
+    published: [1739],
+  };
+  return corpus()
+    .author("span", { forename: "Sam", surname: "Span" })
+    .work("span", "w", {
+      title: "A Spanned Work",
+      breadcrumb: "Spanned",
+      canonical: "1745",
+    })
+    .edition("span", "w", "1739-40", meta, body("abbreviated"))
+    .edition("span", "w", "1739-1740", meta, body("full"))
+    .edition("span", "w", "1745", meta, body("plain"))
+    .build();
+};
+
 /* ---------------------- branch-coverage corpora ---------------------- */
 
 /**

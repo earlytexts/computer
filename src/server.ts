@@ -129,12 +129,15 @@ const editedOrOriginal = (p: URLSearchParams): "edited" | "original" =>
   enumParam("version", p.get("version"), SEARCH_VERSIONS) ?? "edited";
 
 /**
- * A year-shaped path segment names an edition (four digits, optional printing
- * letter: `1772`, `1742a`). No section slug ever takes this shape — section
- * slugs are the last dotted segment of a section id (`Hume.THN.1.2` → `2`), so
- * a bare year cannot occur — which is what lets one segment carry either.
+ * A year-shaped path segment names an edition: four digits, optionally a span
+ * to a later year (abbreviated or full), and an optional printing letter —
+ * `1772`, `1742a`, `1739-40`, `1739-1740`. This is the corpus's own rule for
+ * edition slugs (`YEAR` in the corpus's src/fs/paths.ts), mirrored here. No
+ * section slug ever takes this shape — section slugs are the last dotted
+ * segment of a section id (`Hume.THN.1.2` → `2`), so a bare year cannot occur —
+ * which is what lets one segment carry either.
  */
-const EDITION_RE = /^\d{4}[a-z]?$/;
+const EDITION_RE = /^\d{4}(-\d{2,4})?[a-z]?$/;
 
 const HEADERS = {
   "content-type": "application/json; charset=utf-8",

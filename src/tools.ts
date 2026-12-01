@@ -103,7 +103,7 @@ const scopeWorkProperty = slugProperty(
     "the works borrowed into its text; their matches cite their own work.",
 );
 const editionProperty = slugProperty(
-  'Edition slug: a year like "1751" or "1742a". Omit to use the work\'s canonical edition (the default).',
+  'Edition slug: a year like "1751", "1742a" or "1739-40". Omit to use the work\'s canonical edition (the default).',
 );
 // The two edition-scope knobs for the universe-filter tools (search, frequency,
 // concordance, keywords, collocations): see scope.ts.
