@@ -7,7 +7,6 @@
  */
 
 import type { Block } from "@earlytexts/markit";
-import { fold } from "@earlytexts/corpus/wire";
 import type {
   CatalogueArtefact,
   CountGrouping,

@@ -77,8 +77,9 @@ logic of their own.
   routes.
 - [src/worker.ts](src/worker.ts) — HTTP on Cloudflare Workers: `serveComputer`
   over the R2 binding (the deploy's `BUILD_ID` prefix, fronted by the Cache
-  API), the same `createHandler`, whole GET responses cached per build, and the
-  rate-limiting binding in place of the in-process bucket.
+  API), the same `createHandler`, whole GET responses cached per build, every
+  response naming its build in `x-build-id` (the sites key their page caches on
+  it), and the rate-limiting binding in place of the in-process bucket.
 - [src/stdio.ts](src/stdio.ts) — the same corpus tools over MCP on stdio.
 - [src/config.ts](src/config.ts) — environment → settings (corpus/artefacts
   dirs, port, rate limit), and the Worker's bindings → its settings; the core

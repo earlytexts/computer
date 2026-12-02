@@ -17,7 +17,7 @@
  *
  * The cache is per data centre and works on `*.workers.dev` as well as a custom
  * domain (each host has its own entries). It survives redeploys of the same
- * BUILD_ID.
+ * BUILD_ID. Every response names its build in `x-build-id`.
  */
 
 import { cachedBlobs, type CacheLike, r2Blobs } from "./core/blobs.ts";
@@ -55,15 +55,15 @@ export const createWorker = (openCache: () => Promise<CacheLike>): Worker => {
   return {
     fetch: async (req, env, ctx) => {
       const { buildId, handle } = instance(env);
-      if (req.method !== "GET") return handle(req);
+      if (req.method !== "GET") return named(await handle(req), buildId);
       const key = responseKey(req.url, buildId);
       const hit = await cache.match(key);
-      if (hit !== undefined) return fromCache(hit);
+      if (hit !== undefined) return named(fromCache(hit), buildId);
       const response = await handle(req);
       if (response.status === 200) {
         ctx.waitUntil(cache.put(key, toCache(response)).catch(() => {}));
       }
-      return response;
+      return named(response, buildId);
     },
   };
 };
@@ -129,6 +129,18 @@ const fromCache = (hit: Response): Response => {
   headers.delete(CLIENT_CACHE_CONTROL);
   return rewrap(hit, headers);
 };
+
+/**
+ * A response carrying the build it came from (`x-build-id`): the sites key
+ * their own page caches on it, so a new build supersedes their pages too.
+ */
+const named = (response: Response, buildId: string): Response => {
+  const headers = new Headers(response.headers);
+  headers.set(BUILD_HEADER, buildId);
+  return rewrap(response, headers);
+};
+
+const BUILD_HEADER = "x-build-id";
 
 /**
  * A response's body under new headers. A body that is already encoded (a

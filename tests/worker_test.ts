@@ -184,6 +184,26 @@ Deno.test("the worker rate-limits through the binding, keyed by cf-connecting-ip
   assertEquals(keys, ["203.0.113.1", "203.0.113.9"]);
 });
 
+Deno.test("the worker names its build on every response", async () => {
+  // The sites key their page caches on it (see web/ui's pageCache.ts).
+  const { bucket } = await bucketFor("b7");
+  const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b7" };
+  const w = createWorker(() => Promise.resolve(memoryCache()));
+  const { ctx, settle } = context();
+  const requests = [
+    get("/"),
+    get("/"), // now a cache hit
+    get("/edition/nobody/nothing"), // an error
+    new Request("https://api.example/mcp", { method: "POST", body: "{}" }),
+  ];
+  for (const request of requests) {
+    const response = await w.fetch(request, env, ctx);
+    assertEquals(response.headers.get("x-build-id"), "b7", request.url);
+    await response.body?.cancel();
+    await settle();
+  }
+});
+
 Deno.test("the worker switches build with BUILD_ID, and requires one", async () => {
   const w = createWorker(() => Promise.resolve(memoryCache()));
   const { ctx } = context();
