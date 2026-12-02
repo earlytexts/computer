@@ -1,12 +1,18 @@
 /**
- * Pre-render the reading pages (see pages.ts for the format). Runs after the
+ * Pre-render the reading pages, and the compare routes' per-work entries (see
+ * pages.ts for the format). Runs after the
  * artefacts are serialized, over those very files, through the serve side's
  * own tables, block store and response builders — so a stored page is exactly
  * what the live route would have answered, and there is one implementation of
  * each response.
  */
 
-import { type ArtefactFiles, PIPELINE_VERSION } from "../artefacts.ts";
+import {
+  type ArtefactFiles,
+  editionDir,
+  PIPELINE_VERSION,
+  type ReadingTables,
+} from "../artefacts.ts";
 import { memoryBlobs } from "../blobs.ts";
 import {
   CATALOGUE_PAGE,
@@ -17,6 +23,8 @@ import {
   type PageRoutes,
   PAGES_JSON,
   withVersion,
+  type WorkPage,
+  WORKS_PAGE,
 } from "../pages.ts";
 import {
   catalogueResponse,
@@ -42,13 +50,16 @@ export const buildPages = async (files: ArtefactFiles): Promise<void> => {
   const blobs = memoryBlobs(() => files);
   const tables = loadTables(blobs);
   const catalogue = await tables.catalogue();
-  const store = createBlockStore(await tables.reading(), blobs);
+  const reading = await tables.reading();
+  const store = createBlockStore(reading, blobs);
 
   files.set(
     CATALOGUE_PAGE,
     await gzip(encoder.encode(JSON.stringify(catalogueResponse(catalogue)))),
   );
   const routes: PageRoutes = { pipelineVersion: PIPELINE_VERSION, works: {} };
+  const entries: Uint8Array[] = [];
+  let at = 0;
   for (const [hostWork, work] of indexHosts(catalogue)) {
     const authors = work.meta.authorSlugs.map(
       (slug) => findAuthorEntry(catalogue, slug)!.meta,
@@ -60,8 +71,16 @@ export const buildPages = async (files: ArtefactFiles): Promise<void> => {
       files.set(packKey(hostWork, edition.meta.slug), bytes);
       editions[edition.meta.slug] = indexLength;
     }
-    routes.works[hostWork] = { canonical: work.meta.canonicalSlug, editions };
+    const entry = encode(JSON.stringify(workPage(reading, authors, work)));
+    entries.push(entry);
+    routes.works[hostWork] = {
+      canonical: work.meta.canonicalSlug,
+      editions,
+      entry: [at, entry.length],
+    };
+    at += entry.length;
   }
+  files.set(WORKS_PAGE, concat(entries, at));
   files.set(PAGES_JSON, encoder.encode(JSON.stringify(routes)));
 };
 
@@ -119,6 +138,54 @@ const renderEdition = async (
 };
 
 const encode = (text: string): Uint8Array => encoder.encode(text);
+
+/**
+ * A work's compare entry: its authors and catalogue entry, and the location of
+ * every block its editions' skeletons name (their own, or borrowed from
+ * another edition's file).
+ */
+const workPage = (
+  reading: ReadingTables,
+  authors: AuthorMeta[],
+  work: WorkEntry,
+): WorkPage => {
+  const { manifest, units } = reading;
+  const files: string[] = [];
+  const fileIndex = new Map<string, number>();
+  const located: WorkPage["units"] = {};
+  const locate = (unit: number) => {
+    const file = `${editionDir(manifest.editions[units.edition[unit]])}` +
+      "/blocks.jsonl";
+    let f = fileIndex.get(file);
+    if (f === undefined) {
+      f = files.length;
+      fileIndex.set(file, f);
+      files.push(file);
+    }
+    located[unit] = [f, units.byteOffset[unit], units.byteLength[unit]];
+  };
+  const walk = (sections: SkeletonSection[]) => {
+    for (const section of sections) {
+      section.units.forEach(locate);
+      walk(section.children);
+    }
+  };
+  for (const edition of work.editions) {
+    edition.units.forEach(locate);
+    walk(edition.sections);
+  }
+  return { authors, work, files, units: located };
+};
+
+const concat = (parts: Uint8Array[], length: number): Uint8Array => {
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+};
 
 /** Every section's path, depth-first. */
 const sectionPaths = (sections: SkeletonSection[]): string[][] =>

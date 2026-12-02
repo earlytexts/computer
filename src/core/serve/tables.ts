@@ -3,12 +3,13 @@
  * the life of the instance (in a Worker, the isolate). Nothing is read until a
  * route asks for it, and each route asks only for what it needs:
  *
- *   manifest()   manifest.json                     the topic routes
- *   catalogue()  catalogue.json                    the catalogue + slug lookups
- *   reading()    manifest + units                  the text, compare and
- *                                                  similarity routes
- *   analysis()   + catalogue, vocab, overlay, and  search and the statistics
- *                the postings header
+ *   manifest()   manifest.json                     the vector routes
+ *   catalogue()  catalogue.json                    the page build (no route
+ *                                                  reads it: the reading and
+ *                                                  compare routes use pages)
+ *   reading()    manifest + units                  the block and token stores
+ *   analysis()   + vocab, overlay, and the         search and the statistics
+ *                postings header
  *
  * The postings themselves are never read whole on the request path: the
  * header (the per-surface offsets table) is read once, then each query reads
@@ -92,9 +93,8 @@ export const loadTables = (
   });
 
   const analysis = once(async (): Promise<ServeArtefacts> => {
-    const [tables, cat, voc, over, overlayBytes] = await Promise.all([
+    const [tables, voc, over, overlayBytes] = await Promise.all([
       reading(),
-      catalogue(),
       vocab(),
       overlay(),
       blobs.get(ARTEFACT_FILES.postingsOriginal),
@@ -106,7 +106,6 @@ export const loadTables = (
     );
     return {
       ...tables,
-      catalogue: cat,
       vocab: voc,
       postings: rangePostings(
         blobs,

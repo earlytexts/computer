@@ -17,8 +17,6 @@ import {
   createSimilarStore,
   createTokenStore,
   createTopicsStore,
-  findAuthorEntry,
-  indexHosts,
 } from "./store.ts";
 import { type Page, pageJson, type Pages } from "./pages.ts";
 import { once, type Tables } from "./tables.ts";
@@ -53,25 +51,6 @@ export const localComputer = (
   );
   const similarStore = createSimilarStore(blobs);
   const topics = createTopicsStore(blobs);
-  const hosts = once(async () => indexHosts(await tables.catalogue()));
-
-  // Resolve a work by its host path, and the full list of its authors (so every
-  // response carries them). Slugs are lowercased to match the HTTP routes
-  // (server.ts lowercases every path segment).
-  const authorWork = async (host: string, work: string) => {
-    const [catalogue, byHost] = await Promise.all([
-      tables.catalogue(),
-      hosts(),
-    ]);
-    const workEntry = byHost.get(`${lower(host)}/${lower(work)}`);
-    if (workEntry === undefined) return undefined;
-    // The work's authors, mapped to their metadata for the response; every slug
-    // names a catalogue author (the build registered the work under each).
-    const authors = workEntry.meta.authorSlugs.map(
-      (slug) => findAuthorEntry(catalogue, slug)!.meta,
-    );
-    return { authors, work: workEntry };
-  };
 
   return {
     catalogue: async () => pageJson(await pages.catalogue()),
@@ -84,18 +63,18 @@ export const localComputer = (
     sectionFullText: (author, work, edition, path, version = "edited") =>
       page(pages.read("sectionFullText", author, work, edition, path, version)),
     compare: async (author, work, a, b) => {
-      const pair = await authorWork(author, work);
+      const found = await pages.work(author, work);
       // compareResponse resolves the two edition slugs itself.
-      return pair === undefined
+      return found === undefined
         ? undefined
-        : compareResponse(pair.authors, pair.work, lower(a), lower(b));
+        : compareResponse(found.authors, found.work, lower(a), lower(b));
     },
     compareSection: async (author, work, a, b, path, version) => {
-      const pair = await authorWork(author, work);
-      return pair === undefined ? undefined : compareSectionResponse(
-        await store(),
-        pair.authors,
-        pair.work,
+      const found = await pages.work(author, work);
+      return found === undefined ? undefined : compareSectionResponse(
+        found,
+        found.authors,
+        found.work,
         lower(a),
         lower(b),
         lowerPath(path),

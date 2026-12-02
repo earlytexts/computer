@@ -333,7 +333,7 @@ export const compareResponse = (
 };
 
 export const compareSectionResponse = async (
-  store: BlockStore,
+  store: Pick<BlockStore, "blocks">,
   authors: AuthorMeta[],
   work: WorkEntry,
   aSlug: string,

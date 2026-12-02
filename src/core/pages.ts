@@ -15,6 +15,12 @@
  *                                    one pack per edition: its index (JSON,
  *                                    page key → [offset, length] after the
  *                                    index), then the gzipped responses
+ *   pages/works.bin                  one JSON entry per work for the compare
+ *                                    routes (which diff live): its authors,
+ *                                    its catalogue entry, and where each of
+ *                                    its units' blocks sits in which
+ *                                    blocks.jsonl, so a diff reads its two
+ *                                    sections' blocks by range
  *
  * A version whose response differs from the edited one only in its `version`
  * field (an edition with no editorial markup, which is most of them) is not
@@ -26,23 +32,38 @@
  * Workers both provide.
  */
 
-import { PIPELINE_VERSION } from "./artefacts.ts";
-import type { Version } from "../types.ts";
+import { PIPELINE_VERSION, type WorkEntry } from "./artefacts.ts";
+import type { AuthorMeta, Version } from "../types.ts";
 
 /** The reading routes served from pages. */
 export type PageRoute = "edition" | "fullText" | "section" | "sectionFullText";
 
 export const PAGES_JSON = "pages.json";
 export const CATALOGUE_PAGE = "pages/catalogue.json.gz";
+export const WORKS_PAGE = "pages/works.bin";
 
 /** The route index (pages.json). */
 export type PageRoutes = {
   pipelineVersion: string;
-  /** `host/work` → its canonical slug and edition slug → pack index length. */
-  works: Record<
-    string,
-    { canonical: string; editions: Record<string, number> }
-  >;
+  /**
+   * `host/work` → its canonical slug, edition slug → pack index length, and
+   * where its compare entry sits in works.bin.
+   */
+  works: Record<string, {
+    canonical: string;
+    editions: Record<string, number>;
+    entry: [offset: number, length: number];
+  }>;
+};
+
+/** A work's entry in works.bin: what the compare routes read. */
+export type WorkPage = {
+  authors: AuthorMeta[];
+  work: WorkEntry;
+  /** The blocks.jsonl files its units' blocks are in. */
+  files: string[];
+  /** Unit index → [file index, byte offset, byte length] of its block. */
+  units: Record<string, [file: number, offset: number, length: number]>;
 };
 
 /** A pack's index: page key → [offset, length], offsets counted after it. */

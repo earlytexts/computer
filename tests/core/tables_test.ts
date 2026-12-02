@@ -15,7 +15,12 @@ import {
   SIMILAR_JSON,
 } from "../../src/core/artefacts.ts";
 import { type Blobs, memoryBlobs } from "../../src/core/blobs.ts";
-import { CATALOGUE_PAGE, packKey, PAGES_JSON } from "../../src/core/pages.ts";
+import {
+  CATALOGUE_PAGE,
+  packKey,
+  PAGES_JSON,
+  WORKS_PAGE,
+} from "../../src/core/pages.ts";
 import { serveComputer } from "../../src/core/mod.ts";
 import {
   createPages,
@@ -68,11 +73,13 @@ Deno.test("a serve-only computer reads each table only when a route needs it", a
     ].sort(),
   );
 
-  // Search reads the tables, the vocabulary and the postings (by range).
+  // Search reads the tables, the vocabulary and the postings (by range); no
+  // route reads the catalogue table (only the page build does).
   await computer.search({ q: "liberty" });
   assert(keys.has(ARTEFACT_FILES.manifest));
   assert(keys.has(ARTEFACT_FILES.vocab));
   assert(keys.has(ARTEFACT_FILES.postings));
+  assert(!keys.has(ARTEFACT_FILES.catalogue));
 });
 
 Deno.test("the vector routes read the manifest and their own model, not the index", async () => {
@@ -200,4 +207,23 @@ Deno.test("pack indexes are kept under an LRU, and a failed read is retried", as
   await assertRejects(() => read(flaky, "1760"), Error, "is missing");
   current = files;
   assertEquals(await read(flaky, "1760"), await read(reference, "1760"));
+});
+
+Deno.test("the compare routes read their work's entry and their blocks, not the tables", async () => {
+  const { blobs, keys } = await recording();
+  const computer = serveComputer(blobs);
+  assert((await computer.compare("test", "tw", "1750", "1760")) !== undefined);
+  assertEquals([...keys].sort(), [PAGES_JSON, WORKS_PAGE].sort());
+  // The section diff adds only the two editions' blocks files, read by range.
+  const diff = await computer.compareSection(
+    "test",
+    "tw",
+    "1760",
+    "1750",
+    ["1"],
+  );
+  assert(diff !== undefined && diff.blocks.length > 0);
+  const extra = [...keys].filter((k) => k !== PAGES_JSON && k !== WORKS_PAGE);
+  assert(extra.length > 0);
+  for (const key of extra) assert(key.endsWith("/blocks.jsonl"), key);
 });

@@ -83,9 +83,10 @@ export const VOCAB_VERSION = 3;
  * topics.json) to 2; the borrowed-members field on EditionRef to 3; the
  * per-posting resolved-reading column in postings.bin to 4; precomputed
  * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5; the
- * pre-rendered reading pages (pages.json, pages/) to 6.
+ * pre-rendered reading pages (pages.json, pages/) to 6; the compare routes'
+ * per-work entries (pages/works.bin) to 7.
  */
-export const ARTEFACT_VERSION = 6;
+export const ARTEFACT_VERSION = 7;
 export const PIPELINE_VERSION =
   `x${EXTRACTION_VERSION}.t${TOKENIZER_VERSION}.v${VOCAB_VERSION}.a${ARTEFACT_VERSION}`;
 
@@ -463,7 +464,6 @@ export type ReadingTables = {
 
 /** Everything the analysis routes (search and the statistics) read. */
 export type ServeArtefacts = ReadingTables & {
-  catalogue: CatalogueArtefact;
   vocab: Vocab;
   postings: PostingsIndex;
   /** Original-text overlay (see Artefacts); empty when nothing is edited. */
