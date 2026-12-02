@@ -31,6 +31,11 @@
       "simple": { "limit": 1200, "period": 60 }
     }
   ],
+  // Run near R2 rather than at the visitor's edge: a search's sequential
+  // uncached reads then don't each cross an ocean, and the Cache API's entries
+  // concentrate in fewer data centres. The sites stay at the edge and reach
+  // the placed Worker over their service bindings.
+  "placement": { "mode": "smart" },
   "observability": { "enabled": true },
   "workers_dev": true
 }
