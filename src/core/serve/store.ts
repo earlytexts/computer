@@ -133,18 +133,29 @@ export type TokenStore = {
    * version: the edited text's, or the original's (which differs only in the
    * units with editorial markup, read from tokens-original.bin). Units are
    * visited in no set order; the ids are valid only during the visit.
+   *
+   * A call makes at most `maxReads` reads (default `TOKEN_MAX_READS`), shared
+   * between the two streams when the original text needs both, each getting
+   * at least one. The bound yields only to the span cap: a call wanting more
+   * than `maxReads` spans of 4 MB reads in 4 MB spans regardless.
    */
   each: (
     units: number[],
     visit: (unit: number, surfaces: Uint32Array) => void,
     version?: "edited" | "original",
+    maxReads?: number,
   ) => Promise<void>;
 };
+
+/**
+ * The most token-stream reads one request should make: Worker subrequests are
+ * capped per request, so callers making several `each` calls split this.
+ */
+export const TOKEN_MAX_READS = 32;
 
 /** How the token stream is read: few requests, bounded spans in flight. */
 const TOKEN_READS = {
   gap: 64 * 1024,
-  maxReads: 32,
   maxSpan: 4 * 1024 * 1024,
   inFlight: 4,
 };
@@ -163,36 +174,72 @@ export const createTokenStore = (
   );
   const read = (
     key: string,
+    ranges: [number, number][],
     wanted: number[],
-    range: (unit: number) => [number, number],
+    maxReads: number,
     visit: (unit: number, surfaces: Uint32Array) => void,
   ) =>
     eachRange(
       blobs,
       key,
-      wanted.map(range),
-      TOKEN_READS,
+      ranges,
+      { ...TOKEN_READS, maxReads },
       (i, bytes) => visit(wanted[i], uint32s(bytes)),
     );
   return {
-    each: async (wanted, visit, version = "edited") => {
+    each: async (
+      wanted,
+      visit,
+      version = "edited",
+      maxReads = TOKEN_MAX_READS,
+    ) => {
       const fromOriginal = version === "original"
         ? wanted.filter((unit) => original.has(unit))
         : [];
       const rest = fromOriginal.length === 0
         ? wanted
         : wanted.filter((unit) => !original.has(unit));
+      const restRanges = rest.map((unit) => edited[unit]);
+      const originalRanges = fromOriginal.map((unit) => original.get(unit)!);
+      const originalReads = shareOf(maxReads, originalRanges, restRanges);
       await Promise.all([
-        read(ARTEFACT_FILES.tokens, rest, (unit) => edited[unit], visit),
+        read(
+          ARTEFACT_FILES.tokens,
+          restRanges,
+          rest,
+          maxReads - originalReads,
+          visit,
+        ),
         read(
           ARTEFACT_FILES.tokensOriginal,
+          originalRanges,
           fromOriginal,
-          (unit) => original.get(unit)!,
+          originalReads,
           visit,
         ),
       ]);
     },
   };
+};
+
+/**
+ * The reads of `maxReads` to give the ranges `part`, in proportion to their
+ * bytes against `others'`: none when it has no ranges, all when the others
+ * have none, otherwise at least one each.
+ */
+const shareOf = (
+  maxReads: number,
+  part: [number, number][],
+  others: [number, number][],
+): number => {
+  if (part.length === 0) return 0;
+  if (others.length === 0) return maxReads;
+  const bytes = (ranges: [number, number][]) =>
+    ranges.reduce((sum, [, length]) => sum + length, 0);
+  const share = Math.round(
+    maxReads * bytes(part) / (bytes(part) + bytes(others)),
+  );
+  return Math.min(Math.max(share, 1), maxReads - 1);
 };
 
 /** Consecutive runs of these many Uint32 tokens, as byte ranges. */

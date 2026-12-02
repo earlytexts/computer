@@ -53,6 +53,7 @@ import {
   type BlockStore,
   findEditionEntry,
   type SimilarStore,
+  TOKEN_MAX_READS,
   type TokenStore,
   type TopicsStore,
 } from "./store.ts";
@@ -1203,7 +1204,7 @@ export const concordanceResponse = async (
     : await contextPage(
       all,
       { side: sort, phraseLen, window, page, perPage },
-      (units, visit) => tokens.each(units, visit, version),
+      (units, visit, maxReads) => tokens.each(units, visit, version, maxReads),
     );
   const lines = (await concordanceLines(
     store,
@@ -1237,12 +1238,20 @@ type Occurrence = { unitIndex: number; start: number };
 const SHALLOW_KEY = 3;
 
 /**
+ * The token reads of the full-key pass (see `contextPage`); the shallow pass,
+ * which streams every occurrence's unit, gets the rest of the request's
+ * `TOKEN_MAX_READS`.
+ */
+const FULL_KEY_READS = 8;
+
+/**
  * One page of occurrences ordered by their context words on one side (nearest
  * first, up to `window`), then by corpus position. Every occurrence is keyed
  * on its first few context words, read from the token stream, and sorted on
  * that; then only the runs of equal shallow keys the page falls in are keyed
  * in full and put in final order. So the order is exact while memory holds a
- * few ids per occurrence, and no block is read.
+ * few ids per occurrence, and no block is read. The two passes share one
+ * request's token reads.
  */
 const contextPage = async (
   all: Occurrence[],
@@ -1257,7 +1266,11 @@ const contextPage = async (
 ): Promise<{ items: Occurrence[]; pages: number }> => {
   const { page, perPage, window } = order;
   const pages = Math.max(1, Math.ceil(all.length / perPage));
-  const keyed = async (occurrences: Occurrence[], depth: number) => {
+  const keyed = async (
+    occurrences: Occurrence[],
+    depth: number,
+    maxReads: number,
+  ) => {
     const keys = new Int32Array(occurrences.length * depth);
     const byUnit = new Map<number, number[]>();
     occurrences.forEach((o, slot) => {
@@ -1272,11 +1285,15 @@ const contextPage = async (
           start: occurrences[slot].start,
         }, window);
       }
-    });
+    }, maxReads);
     return compareKeys(keys, depth);
   };
 
-  const shallow = await keyed(all, Math.min(window, SHALLOW_KEY));
+  const shallow = await keyed(
+    all,
+    Math.min(window, SHALLOW_KEY),
+    TOKEN_MAX_READS - FULL_KEY_READS,
+  );
   const ranked = all.map((_, i) => i).sort(shallow);
   const from = (page - 1) * perPage;
   const to = Math.min(page * perPage, all.length);
@@ -1288,7 +1305,7 @@ const contextPage = async (
   let hi = to;
   while (hi < all.length && shallow(ranked[hi], ranked[to - 1]) === 0) hi++;
   const run = ranked.slice(lo, hi).map((i) => all[i]);
-  const full = await keyed(run, window);
+  const full = await keyed(run, window, FULL_KEY_READS);
   const final = run.map((_, i) => i).sort((a, b) =>
     full(a, b) ||
     run[a].unitIndex - run[b].unitIndex ||
@@ -1301,6 +1318,7 @@ const contextPage = async (
 type UnitStreams = (
   units: number[],
   visit: (unit: number, surfaces: ArrayLike<number>) => void,
+  maxReads: number,
 ) => Promise<void>;
 
 /**
