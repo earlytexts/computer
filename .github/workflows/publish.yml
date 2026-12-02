@@ -13,7 +13,7 @@ jobs:
 
     permissions:
       contents: "read"
-      id-token: "write" # needed for auth with Deno Deploy
+      id-token: "write" # OIDC authentication with JSR
 
     steps:
       - name: "Clone repository"
