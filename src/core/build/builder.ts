@@ -5,8 +5,9 @@
  * adapter does the disk writes.
  *
  * The invariant everything rests on: text.txt is exactly markit's extracted
- * text over blocks.jsonl, and every offset in tokens.bin/units.json points
- * into it. The pipeline version (extraction + tokenizer) is stamped into the
+ * text over blocks.jsonl, and every offset in units.json points into it; the
+ * token stream (tokens.bin) holds the same tokens the postings' positions
+ * count. The pipeline version (extraction + tokenizer) is stamped into the
  * manifest; artefacts from another version are never served.
  */
 
@@ -747,10 +748,11 @@ export const buildArtefacts = (
     text: string;
     blockLines: Uint8Array[];
     bytes: number;
-    tokens: number[]; // (tempId, charOffset) pairs
   };
   const accumulators = new Map<number, EditionAccumulator>();
   let totalTokens = 0;
+  // Every unit's tokens as interim surface ids, in unit order (tokens.bin).
+  const tokenStream: number[] = [];
 
   // Block (by identity) -> its unit index. Composite editions splice the same
   // child block objects into several parents, so this resolves a borrowed
@@ -770,7 +772,6 @@ export const buildArtefacts = (
           text: "",
           blockLines: [],
           bytes: 0,
-          tokens: [],
         };
         accumulators.set(editionIdx, acc);
       }
@@ -809,7 +810,7 @@ export const buildArtefacts = (
           isCapital(text[token.start]),
           readingOf[position],
         );
-        acc.tokens.push(tempId, units.blobOffset[unitIndex] + token.start);
+        tokenStream.push(tempId);
       }
       totalTokens += tokens.length;
 
@@ -918,12 +919,7 @@ export const buildArtefacts = (
   const overlay = packPostings(overlayPostings, overlayReadings);
 
   const editions: BuiltEdition[] = [...accumulators.values()].map((acc) => {
-    const tokens = new Uint32Array(acc.tokens.length);
-    for (let i = 0; i < acc.tokens.length; i += 2) {
-      tokens[i] = tempToFinal[acc.tokens[i]];
-      tokens[i + 1] = acc.tokens[i + 1];
-    }
-    return { ...acc.ref, text: acc.text, blockLines: acc.blockLines, tokens };
+    return { ...acc.ref, text: acc.text, blockLines: acc.blockLines };
   });
 
   // The metadata tree and per-edition skeletons, built from the composed
@@ -986,6 +982,7 @@ export const buildArtefacts = (
     ...source,
     catalogue: catalogueArtefact,
     editions,
+    tokens: Uint32Array.from(tokenStream, (tempId) => tempToFinal[tempId]),
     dtm,
     similarity: buildSimilarity(dtm, editionRefs, units),
     topics: buildTopics(dtm),

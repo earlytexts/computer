@@ -29,6 +29,7 @@ export { EXEMPT, resolveTokenReadings, surfaceReadings } from "./readings.ts";
 
 /* search */
 export {
+  lookupId,
   matchRanges,
   occurrences,
   parseQuery,
@@ -74,5 +75,5 @@ export { aggregateMix } from "./topics.ts";
 export { diffBlocks, diffToBlocks } from "./diff.ts";
 export { alignSections, findSectionByKey } from "./compare.ts";
 export type { AlignedSection, SectionNode } from "./compare.ts";
-export { compareLines, lineParts } from "./concordance.ts";
+export { compareKeys, lineParts, recordKey } from "./concordance.ts";
 export type { Sort } from "./concordance.ts";

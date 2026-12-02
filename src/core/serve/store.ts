@@ -11,6 +11,7 @@
 
 import type { Block } from "@earlytexts/markit";
 import {
+  ARTEFACT_FILES,
   type AuthorEntry,
   type CatalogueArtefact,
   editionDir,
@@ -25,9 +26,10 @@ import {
   TOPICS_BIN,
   TOPICS_JSON,
   uint32s,
+  type UnitTable,
   type WorkEntry,
 } from "../artefacts.ts";
-import { type Blobs, required } from "../blobs.ts";
+import { type Blobs, eachRange, required } from "../blobs.ts";
 import { once } from "./tables.ts";
 
 /* --------------------------- block store ----------------------------- */
@@ -117,68 +119,51 @@ export const createBlockStore = (
 /* --------------------------- token store ----------------------------- */
 
 /**
- * Reads the ordered token stream for the collocations route, which (unlike the
- * inverted index) needs to know what stands next to a given token. Each
- * edition's tokens.bin is `(surface id, char offset)` Uint32 pairs in reading
- * order; a unit's tokens are the contiguous run after the token counts of the
- * units before it in the edition (units are written in blocks.jsonl order, the
- * order they were tokenized). Whole editions are cached under a small LRU — a
- * collocation query touches only the node word's units, clustered in a handful
- * of editions — and only the surface ids are returned (the char offsets serve
- * future work).
+ * Reads the ordered token stream (tokens.bin) for the routes that need to know
+ * what stands next to a token: the collocation windows and the concordance
+ * sort keys. A unit's tokens are the surface ids after the token counts of the
+ * units before it, so any set of units is a set of byte ranges. They are read
+ * in few, bounded spans (neighbouring units together, at most a few spans held
+ * at once) and handed to a visitor, which keeps what it needs; nothing else is
+ * kept, so a scope of any size is read in bounded memory.
  */
 export type TokenStore = {
-  /** The surface ids of a unit's tokens, in reading order. */
-  unitSurfaces: (unitIndex: number) => Promise<Uint32Array>;
+  /**
+   * Visit each unit's tokens (surface ids, in reading order). Units are
+   * visited in no set order; the ids are valid only during the visit.
+   */
+  each: (
+    units: number[],
+    visit: (unit: number, surfaces: Uint32Array) => void,
+  ) => Promise<void>;
+};
+
+/** How the token stream is read: few requests, bounded spans in flight. */
+const TOKEN_READS = {
+  gap: 64 * 1024,
+  maxReads: 32,
+  maxSpan: 4 * 1024 * 1024,
+  inFlight: 4,
 };
 
 export const createTokenStore = (
-  artefacts: ReadingTables,
+  units: UnitTable,
   blobs: Blobs,
-  maxEditions = 8,
 ): TokenStore => {
-  // First token (pair) index of every unit within its edition's stream.
-  const unitTokenStart = new Int32Array(artefacts.units.edition.length);
-  for (const unitIndices of artefacts.editionUnits) {
-    let at = 0;
-    for (const unit of unitIndices) {
-      unitTokenStart[unit] = at;
-      at += artefacts.units.tokenCount[unit];
-    }
+  // Byte offset of every unit's run in the stream.
+  const start = new Float64Array(units.tokenCount.length);
+  for (let unit = 1; unit < start.length; unit++) {
+    start[unit] = start[unit - 1] + units.tokenCount[unit - 1] * 4;
   }
-
-  const cache = new Map<number, Promise<Uint32Array>>();
-  const editionTokens = (editionIndex: number): Promise<Uint32Array> => {
-    const cached = cache.get(editionIndex);
-    if (cached !== undefined) {
-      cache.delete(editionIndex); // reinsert as most-recently-used
-      cache.set(editionIndex, cached);
-      return cached;
-    }
-    const ref = artefacts.manifest.editions[editionIndex];
-    const loading = blobs.get(`${editionDir(ref)}/tokens.bin`).then(
-      (bytes) =>
-        bytes === null
-          ? new Uint32Array(0)
-          // Copy to a fresh buffer so the Uint32 view is always 4-aligned.
-          : new Uint32Array(bytes.slice().buffer),
-    );
-    cache.set(editionIndex, loading);
-    while (cache.size > maxEditions) {
-      cache.delete(cache.keys().next().value!);
-    }
-    return loading;
-  };
-
   return {
-    unitSurfaces: async (unitIndex) => {
-      const words = await editionTokens(artefacts.units.edition[unitIndex]);
-      const count = artefacts.units.tokenCount[unitIndex];
-      const start = unitTokenStart[unitIndex];
-      const surfaces = new Uint32Array(count);
-      for (let k = 0; k < count; k++) surfaces[k] = words[(start + k) * 2];
-      return surfaces;
-    },
+    each: (wanted, visit) =>
+      eachRange(
+        blobs,
+        ARTEFACT_FILES.tokens,
+        wanted.map((unit) => [start[unit], units.tokenCount[unit] * 4]),
+        TOKEN_READS,
+        (i, bytes) => visit(wanted[i], uint32s(bytes)),
+      ),
   };
 };
 

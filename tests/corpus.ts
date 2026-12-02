@@ -504,6 +504,41 @@ Plain words of other things, and of the same things again.`,
   return files;
 };
 
+/* -------------------------- the sort corpus -------------------------- */
+
+/**
+ * Concordance context sorts. Three "Of the same kind …" occurrences share their
+ * three nearest right-hand words and differ only at the fourth (two of them not
+ * even there), so ordering them needs the full context and then position. A
+ * correction makes the original text's order differ: "zeal" sorts after "the",
+ * where the edited "ardour" sorts before it.
+ */
+export const sortCorpus = (): Record<string, string> =>
+  corpus()
+    .author("srt", { forename: "Sor", surname: "Ter" })
+    .work("srt", "kinds", {
+      title: "Of Kinds",
+      breadcrumb: "Kinds",
+      canonical: "1700",
+    })
+    .edition(
+      "srt",
+      "kinds",
+      "1700",
+      {
+        imported: true,
+        title: "Of Kinds",
+        breadcrumb: "Kinds",
+        published: [1700],
+      },
+      `{#1}
+Of [-zeal-][+ardour+] much.
+
+{#2}
+Of the same kind zeta. Of the same kind alpha. Of the same kind alpha.`,
+    )
+    .build();
+
 /* ------------------------ the co-author corpus ----------------------- */
 
 // A two-letter correspondence: each letter (section) overrides the work's

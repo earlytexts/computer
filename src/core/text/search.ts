@@ -159,7 +159,10 @@ const isCapital = (first: string): boolean =>
 /* --------------------------- vocabulary lookup ------------------------ */
 
 /** Index of `value` in a sorted array, or undefined. */
-const lookupId = (sorted: string[], value: string): number | undefined => {
+export const lookupId = (
+  sorted: string[],
+  value: string,
+): number | undefined => {
   let lo = 0;
   let hi = sorted.length - 1;
   while (lo <= hi) {

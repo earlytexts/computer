@@ -100,9 +100,10 @@ const llCell = (observed: number, expected: number): number =>
 
 /**
  * Score the collocates of a node word. Pure over the artefacts: the serve layer
- * resolves the node to its surface ids, sums the scope's counts, and reads the
- * node units' ordered surface streams from tokens.bin, passing them in
- * `nodeUnits` (unit index -> the unit's surface-id stream). Marginal frequencies
+ * resolves the node to its surface ids, sums the scope's counts, and streams
+ * the in-scope units the node occurs in from tokens.bin: `eachNodeUnit` hands
+ * each one's surface-id stream to a visitor, which tallies it and keeps
+ * nothing, so memory does not grow with the scope. Marginal frequencies
  * (every collocate's total, and N) come from the count tables over the same
  * scope, so the rates are consistent with the search/keyness counts.
  */
@@ -110,26 +111,17 @@ export const collocations = async (
   artefacts: ServeArtefacts,
   counts: CollocationCounts,
   nodeSurfaces: Set<number>,
-  nodeUnits: Map<number, Uint32Array>,
+  eachNodeUnit: (visit: (surfaces: Uint32Array) => void) => Promise<void>,
   options: CollocationOptions,
 ): Promise<CollocationResult> => {
   const { scopeTokens } = counts;
-  if (scopeTokens === 0 || nodeSurfaces.size === 0 || nodeUnits.size === 0) {
-    return { scopeTokens, nodeCount: 0, windowTokens: 0, rows: [] };
-  }
+  // An empty scope or node visits no units, and so returns `none` below.
+  const none = { scopeTokens, nodeCount: 0, windowTokens: 0, rows: [] };
 
   const { groupOf, labels } = surfaceGroups(artefacts, options.mode);
   // The node's own groups are never reported as collocates of themselves.
   const nodeGroups = new Set<number>();
   for (const id of nodeSurfaces) nodeGroups.add(groupOf[id]);
-
-  // Marginal frequency of every group in scope (C1), each surface counted
-  // under its default reading's group.
-  const surfaceTotals = await counts.surfaceTotals();
-  const total = new Float64Array(labels.length);
-  for (let id = 0; id < groupOf.length; id++) {
-    total[groupOf[id]] += surfaceTotals[id];
-  }
 
   // Walk each node unit's token stream, collecting the distinct context
   // positions around every node occurrence (windows clamped to the unit,
@@ -138,7 +130,7 @@ export const collocations = async (
   let nodeCount = 0;
   let windowTokens = 0;
   const window = options.window;
-  for (const surfaces of nodeUnits.values()) {
+  await eachNodeUnit((surfaces) => {
     const len = surfaces.length;
     const nodeAt = new Uint8Array(len); // node positions, to exclude as context
     const positions: number[] = [];
@@ -148,8 +140,8 @@ export const collocations = async (
         positions.push(p);
       }
     }
-    // nodeUnits only ever holds units the node actually occurs in, so positions
-    // is non-empty.
+    // Only units the node actually occurs in are visited, so positions is
+    // non-empty.
     nodeCount += positions.length;
     const context = new Uint8Array(len); // a position counted at most once
     for (const p of positions) {
@@ -162,6 +154,15 @@ export const collocations = async (
         windowTokens++;
       }
     }
+  });
+  if (nodeCount === 0) return none;
+
+  // Marginal frequency of every group in scope (C1), each surface counted
+  // under its default reading's group.
+  const surfaceTotals = await counts.surfaceTotals();
+  const total = new Float64Array(labels.length);
+  for (let id = 0; id < groupOf.length; id++) {
+    total[groupOf[id]] += surfaceTotals[id];
   }
 
   const n = scopeTokens;

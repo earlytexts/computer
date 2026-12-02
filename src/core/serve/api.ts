@@ -7,6 +7,7 @@
  */
 
 import type { Block } from "@earlytexts/markit";
+import { fold } from "@earlytexts/corpus/wire";
 import type {
   CatalogueArtefact,
   CountGrouping,
@@ -22,7 +23,7 @@ import {
   type AlignedSection,
   alignSections,
   collocations,
-  compareLines,
+  compareKeys,
   diffBlocks,
   diffToBlocks,
   extractText,
@@ -31,11 +32,13 @@ import {
   type KeyMode,
   keyness,
   lineParts,
+  lookupId,
   type MatchLevel,
   matchRanges,
   MAX_SIMILAR,
   occurrences,
   parseQuery,
+  recordKey,
   resolveBlock,
   resolveTargetEdition,
   scopeEditions,
@@ -780,13 +783,6 @@ export const collocationsResponse = async (
       if (inScope[units.edition[unit]] === 1) nodeUnitIndices.add(unit);
     }
   }
-  const nodeUnits = new Map<number, Uint32Array>();
-  await Promise.all(
-    [...nodeUnitIndices].map(async (unit) => {
-      nodeUnits.set(unit, await tokens.unitSurfaces(unit));
-    }),
-  );
-
   const scopeCounts = {
     scopeTokens: await counts.tokens(inScope),
     surfaceTotals: () => counts.sum("edited-exact", inScope),
@@ -795,7 +791,8 @@ export const collocationsResponse = async (
     artefacts,
     scopeCounts,
     nodeSurfaces,
-    nodeUnits,
+    (visit) =>
+      tokens.each([...nodeUnitIndices], (_unit, surfaces) => visit(surfaces)),
     {
       mode,
       window,
@@ -1162,6 +1159,7 @@ const DEFAULT_CONCORDANCE_WINDOW = 6;
  */
 export const concordanceResponse = async (
   store: BlockStore,
+  tokens: TokenStore,
   artefacts: ServeArtefacts,
   params: ConcordanceParams,
 ): Promise<ConcordanceResponse> => {
@@ -1196,33 +1194,28 @@ export const concordanceResponse = async (
       start,
     }))
   );
-  // Position order needs no text, so only the page's blocks are read (a common
-  // word has tens of thousands of hits). Ordering by the context words needs
-  // every line's text first, so those sorts read every matched block.
-  const { items: pageBuilt, pages } = sort === "position"
-    ? await paginateThenRead(
-      all,
+  // Either order is known without the text, so only the page's blocks are
+  // read (a common word has tens of thousands of hits): position order from
+  // the postings, the context orders from the token stream.
+  const { items: wanted, pages } = sort === "position"
+    ? paginate(
+      all.sort((a, b) => a.unitIndex - b.unitIndex || a.start - b.start),
       page,
       perPage,
-      (units) =>
-        concordanceLines(store, artefacts, units, version, phraseLen, window),
     )
-    : paginate(
-      (await concordanceLines(
-        store,
-        artefacts,
-        all,
-        version,
-        phraseLen,
-        window,
-      )).sort(compareLines(sort)),
-      page,
-      perPage,
+    : await contextPage(
+      all,
+      { side: sort, phraseLen, window, page, perPage },
+      unitStreams(store, tokens, artefacts, version),
     );
-  const lines = pageBuilt.map(
-    ({ unitIndex: _u, start: _s, leftWords: _l, rightWords: _r, ...line }) =>
-      line,
-  );
+  const lines = (await concordanceLines(
+    store,
+    artefacts,
+    wanted,
+    version,
+    phraseLen,
+    window,
+  )).map(({ unitIndex: _u, start: _s, ...line }) => line);
   return {
     q,
     window,
@@ -1237,27 +1230,111 @@ export const concordanceResponse = async (
   };
 };
 
-/** A concordance line carrying its sort keys and corpus position, which are
- * stripped off after ordering and paginating. */
-type BuiltLine = ConcordanceLine & {
-  unitIndex: number;
-  start: number;
-  leftWords: string[];
-  rightWords: string[];
+/** A concordance line carrying its corpus position, stripped off after. */
+type BuiltLine = ConcordanceLine & { unitIndex: number; start: number };
+
+/** One occurrence of the phrase: its unit and first token. */
+type Occurrence = { unitIndex: number; start: number };
+
+/** Sort keys hold this many context words at first (see `contextPage`). */
+const SHALLOW_KEY = 3;
+
+/**
+ * One page of occurrences ordered by their context words on one side (nearest
+ * first, up to `window`), then by corpus position. Every occurrence is keyed
+ * on its first few context words, read from the token stream, and sorted on
+ * that; then only the runs of equal shallow keys the page falls in are keyed
+ * in full and put in final order. So the order is exact while memory holds a
+ * few ids per occurrence, and no block is read.
+ */
+const contextPage = async (
+  all: Occurrence[],
+  order: {
+    side: "left" | "right";
+    phraseLen: number;
+    window: number;
+    page: number;
+    perPage: number;
+  },
+  streams: UnitStreams,
+): Promise<{ items: Occurrence[]; pages: number }> => {
+  const { page, perPage, window } = order;
+  const pages = Math.max(1, Math.ceil(all.length / perPage));
+  const keyed = async (occurrences: Occurrence[], depth: number) => {
+    const keys = new Int32Array(occurrences.length * depth);
+    const byUnit = new Map<number, number[]>();
+    occurrences.forEach((o, slot) => {
+      const slots = byUnit.get(o.unitIndex);
+      if (slots === undefined) byUnit.set(o.unitIndex, [slot]);
+      else slots.push(slot);
+    });
+    await streams([...byUnit.keys()], (unit, surfaces) => {
+      for (const slot of byUnit.get(unit)!) {
+        recordKey(keys, slot, depth, surfaces, {
+          ...order,
+          start: occurrences[slot].start,
+        }, window);
+      }
+    });
+    return compareKeys(keys, depth);
+  };
+
+  const shallow = await keyed(all, Math.min(window, SHALLOW_KEY));
+  const ranked = all.map((_, i) => i).sort(shallow);
+  const from = (page - 1) * perPage;
+  const to = Math.min(page * perPage, all.length);
+  if (from >= to) return { items: [], pages };
+  // Widen the page to the runs of equal shallow keys at its edges: their
+  // order needs the full keys.
+  let lo = from;
+  while (lo > 0 && shallow(ranked[lo - 1], ranked[from]) === 0) lo--;
+  let hi = to;
+  while (hi < all.length && shallow(ranked[hi], ranked[to - 1]) === 0) hi++;
+  const run = ranked.slice(lo, hi).map((i) => all[i]);
+  const full = await keyed(run, window);
+  const final = run.map((_, i) => i).sort((a, b) =>
+    full(a, b) ||
+    run[a].unitIndex - run[b].unitIndex ||
+    run[a].start - run[b].start
+  );
+  return { items: final.slice(from - lo, to - lo).map((i) => run[i]), pages };
 };
 
-/** Paginate occurrences in position order, then build only the page's lines. */
-const paginateThenRead = async (
-  all: { unitIndex: number; start: number }[],
-  page: number,
-  perPage: number,
-  build: (
-    wanted: { unitIndex: number; start: number }[],
-  ) => Promise<BuiltLine[]>,
-): Promise<{ items: BuiltLine[]; pages: number }> => {
-  all.sort((a, b) => a.unitIndex - b.unitIndex || a.start - b.start);
-  const { items, pages } = paginate(all, page, perPage);
-  return { items: await build(items), pages };
+/** Hands each of a set of units' token streams to a visitor. */
+type UnitStreams = (
+  units: number[],
+  visit: (unit: number, surfaces: ArrayLike<number>) => void,
+) => Promise<void>;
+
+/**
+ * The units' token streams in a text version. The stream holds the edited
+ * text; for `original`, the units with editorial markup are tokenized from
+ * their blocks instead (they are few), their tokens' surfaces looked up in
+ * the vocabulary (which holds the original text's surfaces too).
+ */
+const unitStreams = (
+  store: BlockStore,
+  tokens: TokenStore,
+  artefacts: ServeArtefacts,
+  version: Version,
+): UnitStreams =>
+async (units, visit) => {
+  const fromBlocks = version === "original"
+    ? units.filter((unit) => artefacts.affectedUnits.has(unit))
+    : [];
+  const skip = new Set(fromBlocks);
+  await Promise.all([
+    tokens.each(units.filter((unit) => !skip.has(unit)), visit),
+    ...fromBlocks.map(async (unit) => {
+      const block = await store.unitBlock(unit);
+      visit(
+        unit,
+        tokenize(block, { version: "original" }).map((token) =>
+          lookupId(artefacts.vocab.surfaces, fold(token.text))!
+        ),
+      );
+    }),
+  ]);
 };
 
 /**
@@ -1298,8 +1375,6 @@ const concordanceLines = async (
       rightTruncated: parts.rightTruncated,
       unitIndex,
       start,
-      leftWords: parts.leftWords,
-      rightWords: parts.rightWords,
     });
   }
   return built;

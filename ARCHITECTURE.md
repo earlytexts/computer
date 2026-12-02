@@ -170,12 +170,12 @@ core.
   tables, each read on first use and kept: the manifest and units for the block
   and token stores, plus the vocabulary and the postings for search and the
   statistics; the primary postings are read by byte range per surface, never
-  whole except for the corpus-wide tallies, which a deployment can turn off),
-  `store.ts` (lazy block, token-stream, similarity, and topic-model reads — the
-  block-store and token-store LRUs and byte-range reads and the cached
-  document-term matrix and topic model, over `Blobs` — and catalogue lookups),
-  `api.ts` (pure response builders), and `localComputer.ts` (the in-process
-  `Computer`, awaiting only the tables each method needs).
+  whole), `counts.ts` (the count tables, summed by range), `store.ts` (lazy
+  block, token-stream, similarity, and topic-model reads — the block-store LRU,
+  the token stream's bounded range reads, and the cached document-term matrix
+  and topic model, over `Blobs` — and catalogue lookups), `api.ts` (pure
+  response builders), and `localComputer.ts` (the in-process `Computer`,
+  awaiting only the tables each method needs).
 
 ## The text engine
 
@@ -289,12 +289,17 @@ imports neither `io.ts` nor anything else that needs Deno or node compat.
   for the compare routes, which diff live: the work's authors and catalogue
   entry, and the file and byte range of every block its editions' sections name,
   so a section diff reads only its two sections' blocks.
-- `editions/<author>/<work>/<edition>/blocks.jsonl` + `text.txt` + `tokens.bin`
-  — each compiled block as a JSON line (search hits are read back by byte
-  range), the extracted plain text of every block, and the token stream as
-  (surface id, char offset) pairs. The collocations route reads `tokens.bin`
-  lazily (the node word's units only, cached per edition); `text.txt` is for
-  rebuilding the index and future corpus analysis.
+- `tokens.bin` — the token stream over the edited text: every unit's tokens as
+  surface ids (Uint32), in unit order, so a unit's run starts after the token
+  counts of the units before it. Collocations read their node units' runs and
+  concordance context sorts their occurrences' runs, by range: neighbouring runs
+  as one read, at most 32 reads of at most 4 MB, four held at once, each dropped
+  once visited. Surfaces are folded and sorted, so comparing ids orders context
+  words as comparing the words does.
+- `editions/<author>/<work>/<edition>/blocks.jsonl` + `text.txt` — each compiled
+  block as a JSON line (search hits are read back by byte range), and the
+  extracted plain text of every block (for rebuilding the index and future
+  corpus analysis).
 
 ### The design invariant
 
@@ -326,10 +331,10 @@ compare routes read their work's entry in `pages/works.bin`, then their two
 sections' blocks by byte range; search and the statistics add the vocabulary and
 the postings header, then read each query surface's postings by byte range;
 keywords reads only the manifest and the count tables; collocations reads the
-node word's postings, its totals from the count tables, and the per-edition
-`tokens.bin` lazily under its own LRU (whole files, so a common word over a wide
-scope still reads a great deal; Phase 3g of the Cloudflare plan streams them).
-Nothing reads the whole postings index.
+node word's postings, its totals from the count tables, and its node units'
+token runs, streamed in bounded spans; concordance reads only its page's blocks,
+taking a context sort's order from the token stream. Nothing reads the whole
+postings index.
 
 The index is keyed by surface form and queries are expanded through the
 vocabulary, so the exact/spelling/form layers share one index. Search ranks hits
@@ -364,7 +369,8 @@ directory).
   invisible: the codec round-trips, and a stale corpus is rebuilt while a fresh
   one is not. `tables_test.ts` pins the serve path's laziness, the range-read
   postings, that keywords read only the count tables and nothing reads the whole
-  index, and missing-table reporting; `store_test.ts` the stores' LRUs.
+  index, and missing-table reporting; `store_test.ts` the block store's LRU and
+  the token stream.
 - **`tests/wiring/`** — thin tests that the servers translate to and from the
   `Computer` correctly, not the corpus behaviour. `http_test.ts` (createHandler:
   routing, query parsing, status codes, headers, the rate limiter with an

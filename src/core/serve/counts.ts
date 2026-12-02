@@ -70,8 +70,7 @@ export const createCountStore = (
         blobs,
         COUNTS_BIN,
         plan.map((term) => term.range),
-        GAP,
-        MAX_READS,
+        { gap: GAP, maxReads: MAX_READS },
       );
       vectors.forEach((bytes, i) => {
         const words = uint32s(bytes);

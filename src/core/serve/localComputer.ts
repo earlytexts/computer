@@ -48,7 +48,7 @@ export const localComputer = (
     createBlockStore(await tables.reading(), blobs)
   );
   const tokens = once(async () =>
-    createTokenStore(await tables.reading(), blobs)
+    createTokenStore((await tables.reading()).units, blobs)
   );
   const similarStore = createSimilarStore(blobs);
   const topics = createTopicsStore(blobs);
@@ -88,7 +88,12 @@ export const localComputer = (
     frequency: async (params) =>
       frequencyResponse(await tables.analysis(), params),
     concordance: async (params) =>
-      concordanceResponse(await store(), await tables.analysis(), params),
+      concordanceResponse(
+        await store(),
+        await tokens(),
+        await tables.analysis(),
+        params,
+      ),
     keywords: async (params) =>
       keywordsResponse(await tables.manifest(), counts, params),
     collocations: async (params) =>

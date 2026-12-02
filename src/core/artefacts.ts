@@ -48,15 +48,19 @@
  *   topics.json      the topic model's metadata: the topic count K, the document
  *                    row labels (the DTM's documents, in order), and per topic its
  *                    highest-weight lemmas (the topic-term distribution)
+ *   tokens.bin       the token stream over the edited reading text: every
+ *                    unit's tokens as surface ids (Uint32), in unit order, so
+ *                    a unit's run starts after the token counts of the units
+ *                    before it. Read by range (collocation windows and
+ *                    concordance sort keys)
  *   editions/<author>/<work>/<edition>/
  *     blocks.jsonl   one compiled block per line, in unit order (units.json
  *                    holds byte ranges, so single blocks are read directly)
  *     text.txt       extracted plain text of every unit, "\n"-terminated
- *     tokens.bin     token stream: (surface type, char offset) Uint32 pairs
  *
  * The invariant everything rests on: text.txt is exactly the output of
- * blockText over blocks.jsonl, and every offset in tokens.bin/units.json
- * points into it. The pipeline version (extraction + tokenizer) is stamped
+ * blockText over blocks.jsonl, every offset in units.json points into it, and
+ * tokens.bin holds the tokens the postings' positions count. The pipeline version (extraction + tokenizer) is stamped
  * into the manifest; artefacts from another version are never served.
  *
  * The serve side (serve/tables.ts) reads these lazily, table by table, through
@@ -85,9 +89,10 @@ export const VOCAB_VERSION = 3;
  * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5; the
  * pre-rendered reading pages (pages.json, pages/) to 6; the compare routes'
  * per-work entries (pages/works.bin) to 7; the count tables (counts.bin,
- * counts.json, counts-*.json) to 8.
+ * counts.json, counts-*.json) to 8; one corpus-wide tokens.bin of surface ids
+ * (replacing the per-edition (surface, char offset) streams) to 9.
  */
-export const ARTEFACT_VERSION = 8;
+export const ARTEFACT_VERSION = 9;
 export const PIPELINE_VERSION =
   `x${EXTRACTION_VERSION}.t${TOKENIZER_VERSION}.v${VOCAB_VERSION}.a${ARTEFACT_VERSION}`;
 
@@ -145,12 +150,13 @@ export const ARTEFACT_FILES = {
   postings: "postings.bin",
   postingsOriginal: "postings-original.bin",
   overlay: "overlay.json",
+  tokens: "tokens.bin",
 } as const;
 
 /**
  * The similarity artefact files: every target's ranked neighbours, precomputed
  * at build time from the DTM (which is not itself written out; nothing serves
- * it). Kept out of ARTEFACT_FILES like tokens.bin: read lazily by `/similar`
+ * it). Kept out of ARTEFACT_FILES: read lazily by `/similar`
  * alone. similar.json holds the document labels and the target index;
  * similar.bin the ranked (document, score) pairs, read by range.
  */
@@ -480,8 +486,6 @@ export type BuiltEdition = EditionRef & {
   text: string;
   /** Encoded JSON lines (each ending "\n"), one per unit of this edition. */
   blockLines: Uint8Array[];
-  /** (surface index, char offset into text) pairs. */
-  tokens: Uint32Array;
 };
 
 export type Artefacts = {
@@ -495,6 +499,8 @@ export type Artefacts = {
   /** Unit indices that carry editorial markup, ascending. */
   affectedUnits: number[];
   editions: BuiltEdition[];
+  /** Every unit's tokens as surface ids, in unit order (tokens.bin). */
+  tokens: Uint32Array;
   /** Document-term matrix (TF-IDF), the substrate for similarity and topics. */
   dtm: Dtm;
   /** Every similarity target's ranked neighbours, from the DTM. */
@@ -583,8 +589,8 @@ export const serializeArtefacts = (artefacts: Artefacts): ArtefactFiles => {
     const subdir = editionDir(edition);
     files.set(`${subdir}/blocks.jsonl`, concat(edition.blockLines));
     files.set(`${subdir}/text.txt`, encoder.encode(edition.text));
-    files.set(`${subdir}/tokens.bin`, asBytes(edition.tokens));
   }
+  files.set(ARTEFACT_FILES.tokens, asBytes(artefacts.tokens));
   files.set(ARTEFACT_FILES.postings, postingsBytes(artefacts.postings));
   files.set(
     ARTEFACT_FILES.postingsOriginal,

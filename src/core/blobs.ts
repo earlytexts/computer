@@ -42,55 +42,100 @@ export const required = <T>(key: string, value: T | null): T => {
   return value;
 };
 
+/** How a set of byte ranges is read (see `eachRange`). */
+export type RangeReads = {
+  /** Ranges this close together are read as one span. */
+  gap: number;
+  /** The most requests to make (a Worker's subrequests are capped). */
+  maxReads: number;
+  /** The longest span to read at once (default: unbounded). */
+  maxSpan?: number;
+  /** How many spans to hold at once (default: all of them). */
+  inFlight?: number;
+};
+
 /**
- * Byte ranges of one object, each as its own bytes (in the order given), read
- * in as few requests as sit within `gap` bytes of each other: neighbouring
- * ranges are read as one span (the gap read and discarded) and sliced. At most
- * `maxReads` requests are made (a Worker's subrequests are capped): while the
- * spans are more, the gap doubles.
+ * Byte ranges of one object, each as its own bytes (in the order given): see
+ * `eachRange` for how they are read.
  */
 export const readRanges = async (
   blobs: Blobs,
   key: string,
   ranges: [offset: number, length: number][],
-  gap: number,
-  maxReads: number,
+  reads: RangeReads,
 ): Promise<Uint8Array[]> => {
+  const out: Uint8Array[] = new Array(ranges.length);
+  await eachRange(blobs, key, ranges, reads, (i, bytes) => out[i] = bytes);
+  return out;
+};
+
+/**
+ * Visit byte ranges of one object, each as its own bytes (`visit` gets its
+ * index in `ranges`; the order of visits is not), read in few requests:
+ * ranges within `gap` of each other are read as one span (the gap read and
+ * discarded) and sliced. While the spans number more than `maxReads`, the gap
+ * doubles — up to `maxSpan`, which no span grows past (one range longer than
+ * it is read alone). At most `inFlight` spans are read at once, and a span's
+ * bytes are dropped once its ranges are visited, so a visitor that keeps
+ * nothing reads any amount in bounded memory.
+ */
+export const eachRange = async (
+  blobs: Blobs,
+  key: string,
+  ranges: [offset: number, length: number][],
+  reads: RangeReads,
+  visit: (index: number, bytes: Uint8Array) => void,
+): Promise<void> => {
   const order = ranges.map((_, i) => i)
     .sort((a, b) => ranges[a][0] - ranges[b][0]);
-  let spans = spansOf(ranges, order, gap);
-  while (spans.length > maxReads) {
+  const maxSpan = reads.maxSpan ?? Infinity;
+  let gap = reads.gap;
+  let spans = spansOf(ranges, order, gap, maxSpan);
+  while (spans.length > reads.maxReads && gap < maxSpan) {
     gap *= 2;
-    spans = spansOf(ranges, order, gap);
+    spans = spansOf(ranges, order, gap, maxSpan);
   }
-  const out: Uint8Array[] = new Array(ranges.length);
-  await Promise.all(spans.map(async (span) => {
-    const bytes = required(
-      key,
-      await blobs.getRange(key, span.start, span.end - span.start),
-    );
-    for (const i of span.members) {
-      const at = ranges[i][0] - span.start;
-      out[i] = bytes.subarray(at, at + ranges[i][1]);
+  let next = 0;
+  const reader = async () => {
+    while (next < spans.length) {
+      const span = spans[next++];
+      const bytes = required(
+        key,
+        await blobs.getRange(key, span.start, span.end - span.start),
+      );
+      for (const i of span.members) {
+        const at = ranges[i][0] - span.start;
+        visit(i, bytes.subarray(at, at + ranges[i][1]));
+      }
     }
-  }));
-  return out;
+  };
+  const readers = Math.min(reads.inFlight ?? spans.length, spans.length);
+  await Promise.all(Array.from({ length: readers }, reader));
 };
 
 type Span = { start: number; end: number; members: number[] };
 
-/** Ranges (visited in offset order) grouped into spans `gap` apart or more. */
+/**
+ * Ranges (visited in offset order) grouped into spans: a range joins the last
+ * span when it starts within `gap` of its end and the span stays within
+ * `maxSpan` bytes.
+ */
 const spansOf = (
   ranges: [number, number][],
   order: number[],
   gap: number,
+  maxSpan: number,
 ): Span[] => {
   const spans: Span[] = [];
   for (const i of order) {
     const [offset, length] = ranges[i];
     const last = spans[spans.length - 1];
-    if (last !== undefined && offset <= last.end + gap) {
-      last.end = Math.max(last.end, offset + length);
+    const end = Math.max(last?.end ?? 0, offset + length);
+    if (
+      last !== undefined && offset <= last.end + gap &&
+      end - last.start <= maxSpan
+    ) {
+      last.end = end;
       last.members.push(i);
     } else spans.push({ start: offset, end: offset + length, members: [i] });
   }

@@ -1,9 +1,10 @@
 /**
  * The lazy block/token stores and the similarity/topic-model stores are the serve
  * side's on-disk caches — the same kind of internal optimisation cache_test
- * pins. These tests own the two properties the rest of the suite never sees:
- * the per-edition LRU evicts once it passes its cap, and a missing large
- * artefact is reported clearly rather than crashing obscurely.
+ * pins. These tests own the properties the rest of the suite never sees: the
+ * block store's per-edition LRU evicts once it passes its cap, the token
+ * stream hands back exactly each unit's tokens, and a missing large artefact
+ * is reported clearly rather than crashing obscurely.
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -15,7 +16,8 @@ import {
   createTokenStore,
   createTopicsStore,
 } from "../../src/core/serve/store.ts";
-import { extractText } from "../../src/core/text/mod.ts";
+import { extractText, tokenize } from "../../src/core/text/mod.ts";
+import { fold } from "@earlytexts/corpus/wire";
 import { testData, unitText } from "../helpers.ts";
 
 /** Two unit indices that belong to different editions. */
@@ -38,15 +40,26 @@ Deno.test("the block store evicts the least-recently-used edition past its cap",
   assertEquals(extractText(await store.block(a)).text, unitText(data, a));
 });
 
-Deno.test("the token store evicts the least-recently-used edition past its cap", async () => {
+Deno.test("the token store hands back each unit's tokens as surface ids", async () => {
   const data = await testData();
-  const [a, b] = twoEditionUnits(data.artefacts.units.edition);
-  const tokens = createTokenStore(data.artefacts, data.blocks, 1);
-  const surfacesA = await tokens.unitSurfaces(a);
-  assertEquals(surfacesA.length, data.artefacts.units.tokenCount[a]);
-  await tokens.unitSurfaces(b); // evicts edition a
-  const reloaded = await tokens.unitSurfaces(a); // reloads it
-  assertEquals(reloaded, surfacesA);
+  const { units, vocab } = data.artefacts;
+  const tokens = createTokenStore(units, data.blocks);
+  // Every unit, in a scrambled order: each stream is its block's tokens,
+  // folded, as ids into the sorted surfaces.
+  const all = units.tokenCount.map((_, unit) => unit).reverse();
+  const seen = new Map<number, string[]>();
+  await tokens.each(all, (unit, surfaces) => {
+    seen.set(unit, [...surfaces].map((id) => vocab.surfaces[id]));
+  });
+  assertEquals(seen.size, all.length);
+  for (const unit of [0, units.tokenCount.length - 1]) {
+    const block = await createBlockStore(data.artefacts, data.blocks)
+      .unitBlock(unit);
+    assertEquals(
+      seen.get(unit),
+      tokenize(block).map((token) => fold(token.text)),
+    );
+  }
 });
 
 /** Blobs that hold nothing — every read misses. */
@@ -82,14 +95,17 @@ Deno.test("a missing topic-model artefact is reported, not a cryptic crash", asy
   );
 });
 
-Deno.test("a missing blocks/tokens file degrades to empty rather than crashing", async () => {
+Deno.test("a missing blocks file degrades to empty; a missing token stream is reported", async () => {
   // A reader that finds nothing (a partial/corrupt artefacts directory): the
-  // block store yields no blocks and the token store yields an empty stream.
+  // block store yields no blocks, and the token store names the missing file.
   const data = await testData();
   const blocks = createBlockStore(data.artefacts, emptyReader);
   // The edition has no readable blocks file, so the map is empty.
   await blocks.block(0); // readEditionBlocks sees a null text and returns empty
-  const tokens = createTokenStore(data.artefacts, emptyReader);
-  const surfaces = await tokens.unitSurfaces(0); // editionTokens sees null bytes
-  assertEquals(surfaces.every((s) => s === 0), true);
+  const tokens = createTokenStore(data.artefacts.units, emptyReader);
+  await assertRejects(
+    () => tokens.each([0], () => {}),
+    Error,
+    "artefact tokens.bin is missing",
+  );
 });
