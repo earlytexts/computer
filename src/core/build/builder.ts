@@ -48,6 +48,7 @@ import {
   type DocRef,
   type Dtm,
   type EditionRef,
+  type Manifest,
   PIPELINE_VERSION,
   type Postings,
   READING_EXEMPT,
@@ -59,6 +60,7 @@ import {
   type UnitTable,
   type Vocab,
 } from "../artefacts.ts";
+import { buildCounts } from "./counts.ts";
 
 /* ------------------------------- build ------------------------------- */
 
@@ -954,34 +956,39 @@ export const buildArtefacts = (
   // several authors), so its size is the distinct work count.
   const works = seenWorks.size;
   const dtm = buildDtm(vocab, units, postings);
-  return {
-    manifest: {
-      pipelineVersion: PIPELINE_VERSION,
-      builtAt: new Date().toISOString(),
-      corpus,
-      stats: {
-        authors: catalogue.authors.length,
-        works,
-        editions: editionRefs.length,
-        units: units.edition.length,
-        tokens: totalTokens,
-        surfaces: surfaces.length,
-        spellings: spellingSet.size,
-        lemmas: lemmaSet.size,
-      },
-      editionSlugs: catalogueArtefact.editionSlugs,
-      editions: editionRefs,
-      warnings,
+  const manifest: Manifest = {
+    pipelineVersion: PIPELINE_VERSION,
+    builtAt: new Date().toISOString(),
+    corpus,
+    stats: {
+      authors: catalogue.authors.length,
+      works,
+      editions: editionRefs.length,
+      units: units.edition.length,
+      tokens: totalTokens,
+      surfaces: surfaces.length,
+      spellings: spellingSet.size,
+      lemmas: lemmaSet.size,
     },
-    catalogue: catalogueArtefact,
-    vocab,
+    editionSlugs: catalogueArtefact.editionSlugs,
+    editions: editionRefs,
+    warnings,
+  };
+  const source = {
+    manifest,
     units,
+    vocab,
     postings,
     overlayPostings: overlay,
     affectedUnits,
+  };
+  return {
+    ...source,
+    catalogue: catalogueArtefact,
     editions,
     dtm,
     similarity: buildSimilarity(dtm, editionRefs, units),
     topics: buildTopics(dtm),
+    counts: buildCounts(source),
   };
 };

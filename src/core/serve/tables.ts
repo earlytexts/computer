@@ -11,12 +11,10 @@
  *   analysis()   + vocab, overlay, and the         search and the statistics
  *                postings header
  *
- * The postings themselves are never read whole on the request path: the
- * header (the per-surface offsets table) is read once, then each query reads
- * just its surfaces' pairs and readings by byte range. Only the corpus-wide
- * tallies (keywords, collocation totals) read the whole index, and a
- * deployment that cannot hold it (a Worker, 128 MB) turns that off with
- * `wholeIndex: false`, which makes them fail with an UnavailableError.
+ * The postings themselves are never read whole: the header (the per-surface
+ * offsets table) is read once, then each query reads just its surfaces' pairs
+ * and readings by byte range. The corpus-wide tallies (keywords, collocation
+ * totals) sum the count tables instead (counts.ts).
  *
  * Every table rests on the manifest, so its pipeline-version check runs before
  * any other table is trusted.
@@ -43,7 +41,6 @@ import {
   type Vocab,
 } from "../artefacts.ts";
 import { type Blobs, required } from "../blobs.ts";
-import { UnavailableError } from "../../types.ts";
 
 export type Tables = {
   /** The edition list (its pipeline version checked). */
@@ -56,18 +53,7 @@ export type Tables = {
   analysis: () => Promise<ServeArtefacts>;
 };
 
-export type TableOptions = {
-  /**
-   * Whether the whole primary postings index may be read into memory for the
-   * corpus-wide tallies (default true). A Worker passes false.
-   */
-  wholeIndex?: boolean;
-};
-
-export const loadTables = (
-  blobs: Blobs,
-  options: TableOptions = {},
-): Tables => {
+export const loadTables = (blobs: Blobs): Tables => {
   const text = async (key: string): Promise<string> =>
     required(key, await blobs.getText(key));
   const json = async <T>(key: string): Promise<T> =>
@@ -107,12 +93,7 @@ export const loadTables = (
     return {
       ...tables,
       vocab: voc,
-      postings: rangePostings(
-        blobs,
-        ARTEFACT_FILES.postings,
-        split,
-        options.wholeIndex ?? true,
-      ),
+      postings: rangePostings(blobs, ARTEFACT_FILES.postings, split),
       overlayPostings: memoryPostings(overlayPostings),
       affectedUnits: new Set(over.affectedUnits),
       ...bucketSurfaces(voc),
@@ -139,7 +120,6 @@ export const once = <T>(load: () => Promise<T>): () => Promise<T> => {
 /** A PostingsIndex over a postings file already in memory (the overlay). */
 const memoryPostings = (postings: Postings): PostingsIndex => ({
   surfaces: (ids) => Promise.resolve(slicePostings(postings, ids)),
-  whole: () => Promise.resolve(postings),
 });
 
 const EMPTY: SurfacePostings = {
@@ -150,14 +130,12 @@ const EMPTY: SurfacePostings = {
 /**
  * A PostingsIndex that reads a postings file by byte range: the offsets header
  * once, then two ranges (pairs, readings) per surface asked for, all issued in
- * parallel. `whole` reads the entire file once and keeps it, or — when the
- * deployment cannot hold it — refuses with an UnavailableError.
+ * parallel.
  */
 const rangePostings = (
   blobs: Blobs,
   key: string,
   split: number,
-  wholeIndex: boolean,
 ): PostingsIndex => {
   const header = once(async () =>
     uint32s(required(key, await blobs.getRange(key, 0, split * 4)))
@@ -176,20 +154,10 @@ const rangePostings = (
     ]);
     return { pairs, readings };
   };
-  const whole = once(async () =>
-    parsePostings(required(key, await blobs.get(key)), split)
-  );
   return {
     surfaces: async (ids) => {
       const offsets = await header();
       return Promise.all(ids.map((id) => surface(offsets, id)));
     },
-    whole: wholeIndex ? whole : () =>
-      Promise.reject(
-        new UnavailableError(
-          "keywords and collocations are not yet available on this " +
-            "deployment (they read the whole postings index)",
-        ),
-      ),
   };
 };

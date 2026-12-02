@@ -3,8 +3,7 @@
  * faked: an R2 bucket over the built test artefacts under a build prefix, a
  * Cache API, an execution context, and the rate-limiting binding. These pin
  * what the Worker adds over createHandler — the build prefix, whole-response
- * caching keyed by build, the 503 for the tallies a Worker cannot hold, and
- * the binding-backed rate limit. `wrangler dev` covers the real runtime.
+ * caching keyed by build (successes only), and the binding-backed rate limit. `wrangler dev` covers the real runtime.
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -39,9 +38,12 @@ const bucketFor = async (buildId: string) => {
 };
 
 /** An in-memory Cache API (keyed by URL), with an optional failing put. */
-const memoryCache = (failPuts = false): CacheLike => {
+const memoryCache = (
+  failPuts = false,
+): CacheLike & { size: () => number } => {
   const entries = new Map<string, Response>();
   return {
+    size: () => entries.size,
     match: (request) =>
       Promise.resolve(entries.get(request.url)?.clone() ?? undefined),
     put: (request, response) => {
@@ -99,30 +101,33 @@ Deno.test("the worker serves a build from R2 and caches whole responses", async 
   assert((await search.json()).total > 0);
 });
 
-Deno.test("the worker answers 503 for the tallies and does not cache failures", async () => {
+Deno.test("the worker answers the tallies from the count tables and caches only successes", async () => {
   const { bucket } = await bucketFor("b2");
   const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b2" };
-  const w = createWorker(() => Promise.resolve(memoryCache()));
+  const cache = memoryCache();
+  const w = createWorker(() => Promise.resolve(cache));
   const { ctx, settle } = context();
   for (
     const path of [
       "/keywords?author=test&work=tw&min=1",
-      "/collocations?q=liberty",
+      "/collocations?q=liberty&min=1",
     ]
   ) {
     const response = await w.fetch(get(path), env, ctx);
-    assertEquals(response.status, 503, path);
-    assert((await response.json()).error.includes("not yet available"));
+    assertEquals(response.status, 200, path);
+    assert((await response.json()).total > 0, path);
   }
   await settle();
-  // Not cached: asking again still reaches the computer (and still 503s).
-  const again = await w.fetch(
-    get("/keywords?author=test&work=tw&min=1"),
-    env,
-    ctx,
-  );
-  assertEquals(again.status, 503);
-  await again.body?.cancel();
+  // A failure is not cached (the cache also holds the R2 reads, which a
+  // second miss on the same route does not repeat).
+  await (await w.fetch(get("/edition/nobody/else"), env, ctx)).body?.cancel();
+  await settle();
+  const cached = cache.size();
+  const missing = await w.fetch(get("/edition/nobody/nothing"), env, ctx);
+  assertEquals(missing.status, 404);
+  await missing.body?.cancel();
+  await settle();
+  assertEquals(cache.size(), cached);
 });
 
 Deno.test("the worker passes non-GET requests (MCP) straight through", async () => {

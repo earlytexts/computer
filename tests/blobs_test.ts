@@ -6,13 +6,14 @@
  * without Cloudflare's runtime.
  */
 
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import {
   cachedBlobs,
   type CacheLike,
   memoryBlobs,
   r2Blobs,
   type R2BucketLike,
+  readRanges,
 } from "../src/core/blobs.ts";
 
 const encoder = new TextEncoder();
@@ -69,6 +70,39 @@ Deno.test("memoryBlobs reads whole objects, text, and ranges, null when absent",
   assertEquals(await blobs.get("b.txt"), null);
   assertEquals(await blobs.getText("b.txt"), null);
   assertEquals(await blobs.getRange("b.txt", 0, 1), null);
+});
+
+Deno.test("readRanges merges near ranges into one read, and caps the reads", async () => {
+  const { bucket, calls } = fakeBucket({ "builds/b/k": "abcdefghijklmnop" });
+  const blobs = r2Blobs(bucket, "builds/b/");
+  const text = (parts: Uint8Array[]) =>
+    parts.map((part) => new TextDecoder().decode(part));
+
+  // Ranges come back in the order asked; within `gap` of each other they are
+  // one read (the gap discarded), further apart they are separate reads.
+  const ranges: [number, number][] = [[10, 2], [0, 2], [3, 1], [14, 2]];
+  assertEquals(text(await readRanges(blobs, "k", ranges, 1, 8)), [
+    "kl",
+    "ab",
+    "d",
+    "op",
+  ]);
+  assertEquals(calls.map((c) => c.range), [
+    { offset: 0, length: 4 },
+    { offset: 10, length: 2 },
+    { offset: 14, length: 2 },
+  ]);
+
+  // Over `maxReads`, the gap widens until the reads fit.
+  calls.length = 0;
+  assertEquals(text(await readRanges(blobs, "k", ranges, 1, 2)), [
+    "kl",
+    "ab",
+    "d",
+    "op",
+  ]);
+  assertEquals(calls.length, 2);
+  assert(calls.every((c) => c.range !== undefined));
 });
 
 Deno.test("r2Blobs reads under its build prefix, by range where asked", async () => {

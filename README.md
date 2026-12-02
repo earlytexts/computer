@@ -59,9 +59,9 @@ forwarding its visitors' IPs), else the connection address.
 In production the computer runs as a Cloudflare Worker
 ([src/worker.ts](./src/worker.ts)), serving one build's artefacts from the R2
 bucket `earlytexts-computer` (under `builds/<buildId>/`) instead of from disk.
-It reads each table lazily and the postings by byte range, and never rebuilds. A
-Worker cannot hold the whole postings index, so `/keywords` and `/collocations`
-answer 503 there for now.
+It reads each table lazily and the postings by byte range, and never rebuilds.
+Keywords and the collocation totals sum precomputed per-edition count tables, so
+nothing reads the whole postings index.
 
 ```sh
 deno install            # node_modules for wrangler (package.json, via npm.jsr.io)

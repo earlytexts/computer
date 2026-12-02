@@ -2,15 +2,17 @@
  * The serve side's lazy tables (serve/tables.ts) and pre-rendered pages
  * (serve/pages.ts), through `serveComputer`: the properties a Worker relies on
  * and the behavioural suite never sees. Tables are read only when a route
- * needs them, and the reading routes need none; a deployment that cannot hold the
- * whole postings index refuses the corpus-wide tallies with an
- * UnavailableError instead of running out of memory; and a missing table is
- * reported clearly, without poisoning later reads.
+ * needs them, and the reading routes need none; nothing reads the whole
+ * postings index (the corpus-wide tallies sum the count tables); and a missing
+ * table is reported clearly, without poisoning later reads.
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   ARTEFACT_FILES,
+  COUNT_LABELS,
+  COUNTS_BIN,
+  COUNTS_JSON,
   SIMILAR_BIN,
   SIMILAR_JSON,
 } from "../../src/core/artefacts.ts";
@@ -27,28 +29,36 @@ import {
   pageJson,
   type Pages,
 } from "../../src/core/serve/pages.ts";
-import { UnavailableError } from "../../src/types.ts";
-import { testComputer, testData } from "../helpers.ts";
+import { testData } from "../helpers.ts";
 
-/** Blobs over the built test artefacts that record every key read. */
-const recording = async (): Promise<{ blobs: Blobs; keys: Set<string> }> => {
+/**
+ * Blobs over the built test artefacts that record every key read, and
+ * separately every key read whole.
+ */
+const recording = async (): Promise<
+  { blobs: Blobs; keys: Set<string>; whole: Set<string> }
+> => {
   const { files } = await testData();
   const inner = memoryBlobs(() => files);
   const keys = new Set<string>();
+  const whole = new Set<string>();
   const note = <A extends unknown[], R>(
     read: (key: string, ...rest: A) => R,
+    all = false,
   ) =>
   (key: string, ...rest: A): R => {
     keys.add(key);
+    if (all) whole.add(key);
     return read(key, ...rest);
   };
   return {
     blobs: {
-      get: note(inner.get),
-      getText: note(inner.getText),
+      get: note(inner.get, true),
+      getText: note(inner.getText, true),
       getRange: note(inner.getRange),
     },
     keys,
+    whole,
   };
 };
 
@@ -120,30 +130,36 @@ Deno.test("the vector routes read the manifest and their own model, not the inde
   ]);
 });
 
-Deno.test("without the whole index, search works and the corpus-wide tallies are unavailable", async () => {
-  const { files } = await testData();
-  const computer = serveComputer(memoryBlobs(() => files), {
-    wholeIndex: false,
+Deno.test("keywords read only the count tables, and nothing reads the whole index", async () => {
+  // Keywords sum the scope's editions' count vectors: the manifest (to resolve
+  // the scope), the count index, the vectors by range, and the group labels.
+  const keywords = await recording();
+  const computer = serveComputer(keywords.blobs);
+  const response = await computer.keywords({
+    author: "test",
+    work: "tw",
+    min: 1,
   });
-  const reference = await testComputer();
-  // Range-read search answers exactly as the in-memory computer does.
+  assert(response.total > 0);
   assertEquals(
-    await computer.search({ q: "liberty of the press" }),
-    await reference.search({ q: "liberty of the press" }),
+    [...keywords.keys].sort(),
+    [
+      COUNT_LABELS.lemma,
+      COUNTS_BIN,
+      COUNTS_JSON,
+      ARTEFACT_FILES.manifest,
+    ].sort(),
   );
-  assertEquals(
-    await computer.frequency({ q: "liberty", editions: "all" }),
-    await reference.frequency({ q: "liberty", editions: "all" }),
-  );
-  await assertRejects(
-    () => computer.keywords({ author: "test", work: "tw", min: 1 }),
-    UnavailableError,
-    "not yet available",
-  );
-  await assertRejects(
-    () => computer.collocations({ q: "liberty" }),
-    UnavailableError,
-  );
+  assertEquals(keywords.whole.has(COUNTS_BIN), false);
+
+  // Collocations read the node's postings and token streams by range, and
+  // their totals from the count tables; the postings are never read whole.
+  const collocations = await recording();
+  const other = serveComputer(collocations.blobs);
+  assert((await other.collocations({ q: "liberty", min: 1 })).total > 0);
+  assert(collocations.keys.has(COUNTS_BIN));
+  assertEquals(collocations.whole.has(ARTEFACT_FILES.postings), false);
+  assertEquals(collocations.whole.has(COUNTS_BIN), false);
 });
 
 Deno.test("a missing table is reported, and a later read retries", async () => {

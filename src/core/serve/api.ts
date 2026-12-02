@@ -9,6 +9,8 @@
 import type { Block } from "@earlytexts/markit";
 import type {
   CatalogueArtefact,
+  CountGrouping,
+  CountKind,
   EditionEntry,
   Manifest,
   ServeArtefacts,
@@ -26,7 +28,6 @@ import {
   extractText,
   findSectionByKey,
   highlight,
-  IN_SCOPE,
   type KeyMode,
   keyness,
   lineParts,
@@ -35,7 +36,6 @@ import {
   MAX_SIMILAR,
   occurrences,
   parseQuery,
-  REFERENCE,
   resolveBlock,
   resolveTargetEdition,
   scopeEditions,
@@ -44,7 +44,6 @@ import {
   similarKey,
   type Sort,
   surfaceIds,
-  TARGET,
   targetDocs,
   tokenize,
 } from "../text/mod.ts";
@@ -55,6 +54,8 @@ import {
   type TokenStore,
   type TopicsStore,
 } from "./store.ts";
+import type { CountStore } from "./counts.ts";
+import type { KeynessRow } from "../text/keywords.ts";
 import { editionFilter, resolveEditions } from "../../scope.ts";
 import type {
   AlignedRow,
@@ -133,19 +134,19 @@ const sectionRef = (section: SkeletonSection): SectionRef => ({
   breadcrumb: section.breadcrumb,
 });
 
-/** Find a section in an edition's skeleton by its slug path. */
-const findSkeleton = (
+/** The sections enclosing `section` in its edition, outermost first. */
+const ancestorsOf = (
   sections: SkeletonSection[],
-  path: string[],
-): SkeletonSection | undefined => {
+  section: SkeletonSection,
+): SkeletonSection[] => {
+  const ancestors: SkeletonSection[] = [];
   let current = sections;
-  let found: SkeletonSection | undefined;
-  for (const slug of path) {
-    found = current.find((s) => s.slug === slug.toLowerCase());
-    if (found === undefined) return undefined;
-    current = found.children;
+  for (const slug of section.path.slice(0, -1)) {
+    const parent = current.find((s) => s.slug === slug)!;
+    ancestors.push(parent);
+    current = parent.children;
   }
-  return found;
+  return ancestors;
 };
 
 /** Depth-first flattening of a skeleton (for prev/next navigation). */
@@ -192,12 +193,7 @@ const sectionNav = (
   const index = flat.findIndex((s) =>
     s.path.join("/") === section.path.join("/")
   );
-  const ancestors = section.path.slice(0, -1)
-    .map((_slug, i) =>
-      findSkeleton(edition.sections, section.path.slice(0, i + 1))
-    )
-    .filter((s): s is SkeletonSection => s !== undefined)
-    .map(sectionRef);
+  const ancestors = ancestorsOf(edition.sections, section).map(sectionRef);
   return {
     ancestors,
     prev: flat[index - 1] === undefined
@@ -260,12 +256,9 @@ export const sectionResponse = async (
   authors: AuthorMeta[],
   work: WorkEntry,
   edition: EditionEntry,
-  path: string[],
+  section: SkeletonSection,
   version: Version = "edited",
-): Promise<SectionResponse | undefined> => {
-  const section = findSkeleton(edition.sections, path);
-  if (section === undefined) return undefined;
-
+): Promise<SectionResponse> => {
   const { ancestors, prev, next } = sectionNav(edition, section);
   return {
     authors,
@@ -294,12 +287,9 @@ export const sectionFullTextResponse = async (
   authors: AuthorMeta[],
   work: WorkEntry,
   edition: EditionEntry,
-  path: string[],
+  skeleton: SkeletonSection,
   version: Version = "edited",
-): Promise<SectionFullTextResponse | undefined> => {
-  const skeleton = findSkeleton(edition.sections, path);
-  if (skeleton === undefined) return undefined;
-
+): Promise<SectionFullTextResponse> => {
   const { ancestors, prev, next } = sectionNav(edition, skeleton);
   return {
     authors,
@@ -435,22 +425,6 @@ const inUniverse = (
   edition: string,
 ): boolean =>
   filter === undefined ? canonical : filter === "all" || edition === filter;
-
-/**
- * Project an edition-indexed label array onto the unit-indexed scope array the
- * pure text routines (keyness, collocations) consume: each unit takes its
- * edition's label (0 for out of scope, or a route's TARGET/REFERENCE/IN_SCOPE).
- */
-const labelUnits = (
-  editionOf: ArrayLike<number>,
-  editionLabel: ArrayLike<number>,
-): Int8Array => {
-  const scope = new Int8Array(editionOf.length);
-  for (let unit = 0; unit < scope.length; unit++) {
-    scope[unit] = editionLabel[editionOf[unit]];
-  }
-  return scope;
-};
 
 const MAX_PER_PAGE = 100;
 
@@ -651,7 +625,8 @@ const per1000 = (count: number, tokens: number): number =>
  * result is empty (as an empty query is for the search family).
  */
 export const keywordsResponse = async (
-  artefacts: ServeArtefacts,
+  manifest: Manifest,
+  counts: CountStore,
   params: KeywordsParams,
 ): Promise<KeywordsResponse> => {
   const mode = parseMode(params.by);
@@ -659,66 +634,73 @@ export const keywordsResponse = async (
   const minCount = clamp(params.min, DEFAULT_MIN_COUNT);
   const limit = clamp(params.limit, DEFAULT_KEYWORDS, MAX_KEYWORDS);
   const editionScope = editionFilter(params);
-  const empty: KeywordsResponse = {
+  const respond = (
+    targetTokens: number,
+    referenceTokens: number,
+    rows: KeynessRow[],
+  ): KeywordsResponse => ({
     by: mode,
     version,
     author: params.author ?? null,
     work: params.work ?? null,
     editions: resolveEditions(params),
     edition: params.edition ?? null,
-    targetTokens: 0,
-    referenceTokens: 0,
-    total: 0,
-    results: [],
-  };
+    targetTokens,
+    referenceTokens,
+    total: rows.length,
+    results: rows.map((row) => ({
+      term: row.term,
+      target: row.target,
+      reference: row.reference,
+      targetRelative: per1000(row.target, targetTokens),
+      referenceRelative: per1000(row.reference, referenceTokens),
+      logLikelihood: row.logLikelihood,
+      logRatio: row.logRatio,
+    })),
+  });
   // No target, no keywords (a target is an author, optionally narrowed to a work).
-  if (params.author === undefined) return empty;
+  if (params.author === undefined) return respond(0, 0, []);
 
-  const { manifest, units } = artefacts;
-  // Classify each edition once (target / reference / out), then label its
-  // units. The target resolves by the shared scope rule (scopeEditions), so
-  // naming a collection targets the editions borrowed into it too; the
-  // reference is the rest of the edition universe.
+  // The target resolves by the shared scope rule (scopeEditions), so naming a
+  // collection targets the editions borrowed into it too; the reference is the
+  // rest of the edition universe.
   const target = scopeEditions(manifest.editions, {
     author: params.author,
     work: params.work,
     edition: editionScope,
   });
-  const editionClass = manifest.editions.map((ref, i) =>
-    target[i] === 1
-      ? TARGET
-      : inUniverse(editionScope, ref.canonical, ref.edition)
-      ? REFERENCE
+  const reference = manifest.editions.map((ref, i) =>
+    target[i] !== 1 && inUniverse(editionScope, ref.canonical, ref.edition)
+      ? 1
       : 0
   );
-  const scope = labelUnits(units.edition, editionClass);
+  const [targetTokens, referenceTokens] = await Promise.all([
+    counts.tokens(target),
+    counts.tokens(reference),
+  ]);
+  // No comparison is possible without text on both sides.
+  if (targetTokens === 0 || referenceTokens === 0) {
+    return respond(targetTokens, referenceTokens, []);
+  }
 
-  const result = await keyness(artefacts, scope, {
-    mode,
-    version,
-    minCount,
-    limit,
-  });
-  return {
-    by: mode,
-    version,
-    author: params.author, // narrowed to a string by the guard above
-    work: params.work ?? null,
-    editions: resolveEditions(params),
-    edition: params.edition ?? null,
-    targetTokens: result.targetTokens,
-    referenceTokens: result.referenceTokens,
-    total: result.rows.length,
-    results: result.rows.map((row) => ({
-      term: row.term,
-      target: row.target,
-      reference: row.reference,
-      targetRelative: per1000(row.target, result.targetTokens),
-      referenceRelative: per1000(row.reference, result.referenceTokens),
-      logLikelihood: row.logLikelihood,
-      logRatio: row.logRatio,
-    })),
-  };
+  // `form` counts as the lemma (keywords.ts); the original text's counts come
+  // from the overlay where an edition has editorial markup.
+  const grouping: CountGrouping = mode === "exact" ? "exact" : "lemma";
+  const kind: CountKind = `${
+    version === "original" ? "original" : "edited"
+  }-${grouping}`;
+  const [targetCounts, referenceCounts, labels] = await Promise.all([
+    counts.sum(kind, target),
+    counts.sum(kind, reference),
+    counts.labels(grouping),
+  ]);
+  const rows = keyness(labels, {
+    target: targetCounts,
+    reference: referenceCounts,
+    targetTokens,
+    referenceTokens,
+  }, { minCount, limit });
+  return respond(targetTokens, referenceTokens, rows);
 };
 
 /* ---------------------------- collocations --------------------------- */
@@ -741,6 +723,7 @@ const MAX_WINDOW = 25;
 export const collocationsResponse = async (
   tokens: TokenStore,
   artefacts: ServeArtefacts,
+  counts: CountStore,
   params: CollocationsParams,
 ): Promise<CollocationsResponse> => {
   const q = params.q.trim();
@@ -777,19 +760,14 @@ export const collocationsResponse = async (
   if (nodeSurfaces.size === 0) return empty;
 
   const { manifest, units } = artefacts;
-  // Classify each edition once (in scope / out), then label its units. The
-  // scope resolves by the same rule as search/keywords (scopeEditions):
+  // The scope resolves by the same rule as search/keywords (scopeEditions):
   // canonical editions by default, or the named edition slug ("all" for every
   // printing), with a work filter reaching its borrowed editions.
-  const editionMask = scopeEditions(manifest.editions, {
+  const inScope = scopeEditions(manifest.editions, {
     author: params.author,
     work: params.work,
     edition: editionScope,
   });
-  const editionLabel = manifest.editions.map((_, i) =>
-    editionMask[i] === 1 ? IN_SCOPE : 0
-  );
-  const scope = labelUnits(units.edition, editionLabel);
 
   // The in-scope units that contain the node word — the only ones whose token
   // streams must be read (windows never reach beyond a unit).
@@ -799,7 +777,7 @@ export const collocationsResponse = async (
   ) {
     for (let i = 0; i < pairs.length; i += 2) {
       const unit = pairs[i];
-      if (scope[unit] === IN_SCOPE) nodeUnitIndices.add(unit);
+      if (inScope[units.edition[unit]] === 1) nodeUnitIndices.add(unit);
     }
   }
   const nodeUnits = new Map<number, Uint32Array>();
@@ -809,12 +787,22 @@ export const collocationsResponse = async (
     }),
   );
 
-  const result = await collocations(artefacts, scope, nodeSurfaces, nodeUnits, {
-    mode,
-    window,
-    minCount,
-    limit,
-  });
+  const scopeCounts = {
+    scopeTokens: await counts.tokens(inScope),
+    surfaceTotals: () => counts.sum("edited-exact", inScope),
+  };
+  const result = await collocations(
+    artefacts,
+    scopeCounts,
+    nodeSurfaces,
+    nodeUnits,
+    {
+      mode,
+      window,
+      minCount,
+      limit,
+    },
+  );
   return {
     q,
     by: mode,

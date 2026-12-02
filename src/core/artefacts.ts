@@ -84,9 +84,10 @@ export const VOCAB_VERSION = 3;
  * per-posting resolved-reading column in postings.bin to 4; precomputed
  * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5; the
  * pre-rendered reading pages (pages.json, pages/) to 6; the compare routes'
- * per-work entries (pages/works.bin) to 7.
+ * per-work entries (pages/works.bin) to 7; the count tables (counts.bin,
+ * counts.json, counts-*.json) to 8.
  */
-export const ARTEFACT_VERSION = 7;
+export const ARTEFACT_VERSION = 8;
 export const PIPELINE_VERSION =
   `x${EXTRACTION_VERSION}.t${TOKENIZER_VERSION}.v${VOCAB_VERSION}.a${ARTEFACT_VERSION}`;
 
@@ -164,6 +165,60 @@ export const SIMILAR_JSON = "similar.json";
  */
 export const TOPICS_BIN = "topics.bin";
 export const TOPICS_JSON = "topics.json";
+
+/**
+ * The count tables: every edition's word counts, so keywords and the
+ * collocation totals sum a scope's editions instead of tallying the whole
+ * postings index. counts.json holds the index (`CountsIndex`); counts.bin the
+ * vectors, each a run of (group, count) Uint32 pairs sorted by group, read by
+ * range. The group labels sit in their own files, since only keywords reads
+ * them (collocations has the vocab): lemma groups are the sorted distinct lemma
+ * words (`bucketSurfaces`), exact groups the vocab's surfaces.
+ */
+export const COUNTS_BIN = "counts.bin";
+export const COUNTS_JSON = "counts.json";
+export const COUNT_LABELS: Record<CountGrouping, string> = {
+  lemma: "counts-lemma.json",
+  exact: "counts-exact.json",
+};
+
+/** What a count groups occurrences under: resolved lemma, or exact surface. */
+export type CountGrouping = "lemma" | "exact";
+
+/** A count table: a text version counted at a grouping. */
+export type CountKind = `${"edited" | "original"}-${CountGrouping}`;
+
+export const COUNT_KINDS: CountKind[] = [
+  "edited-lemma",
+  "edited-exact",
+  "original-lemma",
+  "original-exact",
+];
+
+/** A vector's byte range in counts.bin. */
+export type CountRange = [offset: number, length: number];
+
+/** The count tables' index (counts.json). */
+export type CountsIndex = {
+  /** Groups per grouping: the length of a dense vector. */
+  groups: Record<CountGrouping, number>;
+  /** Edition index -> its (edited) token count, the rate denominator. */
+  tokens: number[];
+  /**
+   * Per kind, edition index -> its vector. An edition with no editorial
+   * markup has one text, so its original ranges are its edited ones.
+   */
+  editions: Record<CountKind, CountRange[]>;
+  /** Per kind, the sums over the canonical editions and over all of them. */
+  universe: Record<CountKind, { canonical: CountRange; all: CountRange }>;
+};
+
+/** The built count tables: the index, its vectors, and the group labels. */
+export type Counts = {
+  index: CountsIndex;
+  bin: Uint32Array;
+  labels: Record<CountGrouping, string[]>;
+};
 
 /** The serialized artefacts: a relative path -> bytes map (see serializeArtefacts). */
 export type ArtefactFiles = Map<string, Uint8Array>;
@@ -332,15 +387,12 @@ export type SurfacePostings = {
 
 /**
  * Serve-time access to a postings file. Queries read only the surfaces they
- * expand to (`surfaces`, by byte range where the store allows); the corpus-wide
- * tallies (keywords, the collocation totals) need every posting at once
- * (`whole`), which a deployment too small to hold the index refuses.
+ * expand to (by byte range where the store allows); nothing on the serve path
+ * reads the whole index (the corpus-wide tallies are the count tables).
  */
 export type PostingsIndex = {
   /** The postings of each surface id, in the order given. */
   surfaces: (ids: number[]) => Promise<SurfacePostings[]>;
-  /** The whole index (rejects where the deployment cannot hold it). */
-  whole: () => Promise<Postings>;
 };
 
 /**
@@ -449,6 +501,8 @@ export type Artefacts = {
   similarity: Similarity;
   /** Topic model (NMF over the DTM): topic-term and document-topic factors. */
   topics: Topics;
+  /** Every edition's word counts, for keywords and the collocation totals. */
+  counts: Counts;
 };
 
 /**
@@ -544,6 +598,12 @@ export const serializeArtefacts = (artefacts: Artefacts): ArtefactFiles => {
     SIMILAR_JSON,
     json({ docs: similarity.docs, targets: similarity.targets }),
   );
+  const { counts } = artefacts;
+  files.set(COUNTS_BIN, asBytes(counts.bin));
+  files.set(COUNTS_JSON, json(counts.index));
+  for (const grouping of ["lemma", "exact"] as const) {
+    files.set(COUNT_LABELS[grouping], json(counts.labels[grouping]));
+  }
   const { topics } = artefacts;
   files.set(TOPICS_BIN, asBytes(topics.mix));
   files.set(

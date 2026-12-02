@@ -5,7 +5,8 @@
 
 import { assert, assertEquals } from "@std/assert";
 import { fold } from "@earlytexts/corpus/wire";
-import { testComputer } from "../helpers.ts";
+import { openTestComputer, testComputer } from "../helpers.ts";
+import { exemptCorpus } from "../corpus.ts";
 
 Deno.test("surfaces a target work's distinctive vocabulary", async () => {
   const computer = await testComputer();
@@ -127,4 +128,25 @@ Deno.test("relative rates are per 1000 tokens, to one decimal", async () => {
       Math.round((r.reference / response.referenceTokens) * 1000 * 10) / 10,
     );
   }
+});
+
+Deno.test("an exempt name counts as written, but under no lemma unless one has it", async () => {
+  // "colour" is registered as a respelling of "color"; the exempt [p:Colour]
+  // reads as itself, and no register reading has the lemma "colour".
+  const { computer } = await openTestComputer(exemptCorpus());
+  const target = { author: "hue", min: 1 };
+  const lemma = await computer.keywords(target);
+  const term = (rows: { term: string; target: number }[], name: string) =>
+    rows.find((r) => r.term === name)?.target;
+  assertEquals(term(lemma.results, "color"), 2);
+  // Nothing else gains the name's count either: the target's over-represented
+  // lemmas are exactly those of its own words.
+  assertEquals(lemma.results.map((r) => r.term).sort(), [
+    "and",
+    "color",
+    "of",
+    "the",
+  ]);
+  const exact = await computer.keywords({ ...target, by: "exact" });
+  assertEquals(term(exact.results, "colour"), 3);
 });

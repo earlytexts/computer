@@ -188,8 +188,8 @@ API; the leaves are internal). `build/` and `serve/` import only `text/mod.ts`.
   `readings.ts` resolves an occurrence to its dictionary reading.
 - `search.ts` — query parsing, vocabulary expansion, postings intersection with
   phrase positions.
-- `keywords.ts` — keyness: log-likelihood and log-ratio over a target/reference
-  partition.
+- `keywords.ts` — keyness: log-likelihood and log-ratio over a target's and a
+  reference's summed counts.
 - `collocations.ts` — positional co-occurrence around a node word, scored by
   G²/PMI/t-score.
 - `similar.ts` — cosine similarity over the TF-IDF document vectors.
@@ -265,6 +265,18 @@ imports neither `io.ts` nor anything else that needs Deno or node compat.
   document, each summing to 1), with the topic count, the document row labels,
   and each topic's top terms in the JSON sidecar. Trained at build time and read
   lazily by the `/topics` and `/topics/mix` routes.
+- `counts.bin` + `counts.json` + `counts-lemma.json` + `counts-exact.json` —
+  every edition's word counts, for keywords and the collocation totals. Per
+  edition, four sparse vectors of (group, count) Uint32 pairs: the edited and
+  original text, each counted by resolved lemma and by exact surface (an edition
+  with no editorial markup shares its edited vectors). Also each kind's sums
+  over the canonical editions and over all of them, and each edition's token
+  count. Every scope these routes take resolves to a set of editions, so a
+  request sums its editions' vectors, or takes a universe total less the
+  editions outside the scope, whichever reads fewer bytes. Within each kind the
+  canonical editions come first, so an author's default scope sits in one or two
+  ranges. The labels files name the groups (keywords reads them; collocations
+  has the vocabulary).
 - `pages.json` + `pages/catalogue.json.gz` + `pages/<host>/<work>/<edition>.bin`
   — every reading response rendered at build time: the catalogue, and per
   edition its index page, full text, and each section and section full text, in
@@ -313,10 +325,11 @@ route index, the edition's pack index, one byte range; serve/pages.ts); the
 compare routes read their work's entry in `pages/works.bin`, then their two
 sections' blocks by byte range; search and the statistics add the vocabulary and
 the postings header, then read each query surface's postings by byte range;
-collocations reads the per-edition `tokens.bin` lazily under its own LRU.
-Keywords and the collocation totals tally every posting, so they read the whole
-index (about 80 MB), which the Worker cannot hold; there they answer 503 until
-the count tables (Phase 3a of the Cloudflare plan) replace the scan.
+keywords reads only the manifest and the count tables; collocations reads the
+node word's postings, its totals from the count tables, and the per-edition
+`tokens.bin` lazily under its own LRU (whole files, so a common word over a wide
+scope still reads a great deal; Phase 3g of the Cloudflare plan streams them).
+Nothing reads the whole postings index.
 
 The index is keyed by surface form and queries are expanded through the
 vocabulary, so the exact/spelling/form layers share one index. Search ranks hits
@@ -350,8 +363,8 @@ directory).
   artefact cache exists — it pins the two properties the rest rely on being
   invisible: the codec round-trips, and a stale corpus is rebuilt while a fresh
   one is not. `tables_test.ts` pins the serve path's laziness, the range-read
-  postings (identical answers), the 503 for the tallies without the whole index,
-  and missing-table reporting; `store_test.ts` the stores' LRUs.
+  postings, that keywords read only the count tables and nothing reads the whole
+  index, and missing-table reporting; `store_test.ts` the stores' LRUs.
 - **`tests/wiring/`** — thin tests that the servers translate to and from the
   `Computer` correctly, not the corpus behaviour. `http_test.ts` (createHandler:
   routing, query parsing, status codes, headers, the rate limiter with an
@@ -363,7 +376,7 @@ directory).
   against a temp directory. **`tests/blobs_test.ts`** — the in-memory, R2, and
   Cache API `Blobs` (R2 and the cache faked structurally).
   **`tests/worker_test.ts`** — the Worker entry in-process with its bindings
-  faked: the build prefix, response caching per build, the 503s, the
+  faked: the build prefix, response caching per build (successes only), the
   rate-limiting binding. `wrangler dev` covers the real runtime.
   **`tests/config_test.ts`** — environment → settings.
 - **`tests/e2e/`** — one spawned-process test per entry point. Each materializes

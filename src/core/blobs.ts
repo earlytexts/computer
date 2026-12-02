@@ -42,6 +42,61 @@ export const required = <T>(key: string, value: T | null): T => {
   return value;
 };
 
+/**
+ * Byte ranges of one object, each as its own bytes (in the order given), read
+ * in as few requests as sit within `gap` bytes of each other: neighbouring
+ * ranges are read as one span (the gap read and discarded) and sliced. At most
+ * `maxReads` requests are made (a Worker's subrequests are capped): while the
+ * spans are more, the gap doubles.
+ */
+export const readRanges = async (
+  blobs: Blobs,
+  key: string,
+  ranges: [offset: number, length: number][],
+  gap: number,
+  maxReads: number,
+): Promise<Uint8Array[]> => {
+  const order = ranges.map((_, i) => i)
+    .sort((a, b) => ranges[a][0] - ranges[b][0]);
+  let spans = spansOf(ranges, order, gap);
+  while (spans.length > maxReads) {
+    gap *= 2;
+    spans = spansOf(ranges, order, gap);
+  }
+  const out: Uint8Array[] = new Array(ranges.length);
+  await Promise.all(spans.map(async (span) => {
+    const bytes = required(
+      key,
+      await blobs.getRange(key, span.start, span.end - span.start),
+    );
+    for (const i of span.members) {
+      const at = ranges[i][0] - span.start;
+      out[i] = bytes.subarray(at, at + ranges[i][1]);
+    }
+  }));
+  return out;
+};
+
+type Span = { start: number; end: number; members: number[] };
+
+/** Ranges (visited in offset order) grouped into spans `gap` apart or more. */
+const spansOf = (
+  ranges: [number, number][],
+  order: number[],
+  gap: number,
+): Span[] => {
+  const spans: Span[] = [];
+  for (const i of order) {
+    const [offset, length] = ranges[i];
+    const last = spans[spans.length - 1];
+    if (last !== undefined && offset <= last.end + gap) {
+      last.end = Math.max(last.end, offset + length);
+      last.members.push(i);
+    } else spans.push({ start: offset, end: offset + length, members: [i] });
+  }
+  return spans;
+};
+
 const decoder = new TextDecoder();
 
 /** Derive getText from get, for implementations with no cheaper text path. */

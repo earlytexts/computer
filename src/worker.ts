@@ -7,8 +7,8 @@
  * binding, prefixed with the deploy's BUILD_ID and fronted by the data centre's
  * Cache API. The reading routes and the catalogue send their pre-rendered pages
  * gzipped as stored; Workers decodes them for any client that does not take
- * gzip. The whole postings index is never read here — a Worker has 128 MB
- * — so keywords and collocations answer 503 (see serve/tables.ts).
+ * gzip. Nothing reads the whole postings index (a Worker has 128 MB): keywords
+ * and the collocation totals sum the count tables (see serve/counts.ts).
  *
  * Successful GET responses are cached whole, keyed by URL and BUILD_ID: a
  * build's answers never change, so they are kept at the edge for a day while
@@ -81,7 +81,7 @@ const handlerFor = (
   cache: CacheLike,
 ): (req: Request) => Promise<Response> => {
   const blobs = cachedBlobs(r2Blobs(env.ARTEFACTS, prefix), cache, buildId);
-  const { computer, pages } = serveCore(blobs, { wholeIndex: false });
+  const { computer, pages } = serveCore(blobs);
   const limiter = env.RATE_LIMITER;
   return createHandler({
     computer,

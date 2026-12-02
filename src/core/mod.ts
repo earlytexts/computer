@@ -21,37 +21,33 @@
 import { type Manifest, PIPELINE_VERSION } from "./artefacts.ts";
 import type { Blobs } from "./blobs.ts";
 import { buildArtefactsToDisk, ensureArtefacts } from "./pipeline.ts";
-import { loadTables, type TableOptions } from "./serve/tables.ts";
+import { loadTables } from "./serve/tables.ts";
 import { localComputer } from "./serve/localComputer.ts";
 import { createPages, type Pages } from "./serve/pages.ts";
 import type { Io } from "./io.ts";
 import type { Computer } from "../types.ts";
 
 export { buildArtefactsToDisk, PIPELINE_VERSION };
-export type { Blobs, Computer, Io, Manifest, Pages, TableOptions };
+export type { Blobs, Computer, Io, Manifest, Pages };
 
 /**
  * A `Computer` over the artefacts behind `blobs`, with the pre-rendered reading
  * pages it answers from (which the HTTP server sends as they are). Reads
- * nothing until asked; see tables.ts for `wholeIndex`, which a deployment too
- * small to hold the whole postings index turns off.
+ * nothing until asked (see tables.ts).
  */
 export const serveCore = (
   blobs: Blobs,
-  options: TableOptions = {},
 ): { computer: Computer; pages: Pages } => {
   const pages = createPages(blobs);
   return {
-    computer: localComputer(loadTables(blobs, options), blobs, pages),
+    computer: localComputer(loadTables(blobs), blobs, pages),
     pages,
   };
 };
 
 /** As `serveCore`, the `Computer` alone. */
-export const serveComputer = (
-  blobs: Blobs,
-  options: TableOptions = {},
-): Computer => serveCore(blobs, options).computer;
+export const serveComputer = (blobs: Blobs): Computer =>
+  serveCore(blobs).computer;
 
 /**
  * Open a `Computer` over a local corpus: rebuild its artefacts first if stale

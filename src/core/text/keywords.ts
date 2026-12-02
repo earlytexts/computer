@@ -3,11 +3,11 @@
  * the rest of the corpus does, ranked by statistical over-representation.
  *
  * Unlike search/frequency/concordance, this takes no query — it is a discovery
- * tool. Given a partition of the corpus's units into a TARGET set and a
- * REFERENCE set (the serve layer decides the partition from author/work/edition
- * scope; here it arrives as a per-unit `scope` array), it counts how often every
- * term occurs in each side and scores the difference with two complementary
- * measures, the standard pairing in corpus linguistics:
+ * tool. Given the term counts of a TARGET subcorpus and of a REFERENCE
+ * subcorpus (the serve layer decides the partition from author/work/edition
+ * scope and sums those editions' count tables, built by build/counts.ts), it
+ * scores the difference with two complementary measures, the standard pairing
+ * in corpus linguistics:
  *
  *   - log-likelihood (Dunning's G²): a significance test — how much evidence
  *     there is that the term's rate differs between target and reference. It
@@ -24,26 +24,34 @@
  * measure is meant to surface.
  *
  * Terms are grouped at one of three levels (the `mode`): the citation-form LEMMA
- * (default — "causes"/"caused" → "cause"), the inflection FORM bucket, or the
- * EXACT spelling as written. Counting is over the same index search uses, so
- * the `version` handling (edited primary, original via the overlay) matches.
+ * (default — "causes"/"caused" → "cause"), the inflection FORM bucket (counted
+ * as the lemma, since the register supplies curated lemmas), or the EXACT
+ * spelling as written. The counts are over the same index search uses, so the
+ * `version` handling (edited primary, original via the overlay) matches.
  */
 
-import { type Postings, readingOf, type ServeArtefacts } from "../artefacts.ts";
-import type { Version } from "../../types.ts";
+import type { ServeArtefacts } from "../artefacts.ts";
 
 /** Which type level terms are grouped and reported at. */
 export type KeyMode = "lemma" | "form" | "exact";
 
 export type KeynessOptions = {
-  /** Term grouping level (default "lemma"). */
-  mode: KeyMode;
-  /** Which text to count over: edited reading text or the original. */
-  version: Version;
   /** Minimum target occurrences for a term to be scored (noise floor). */
   minCount: number;
   /** Maximum rows to return, after ranking by log-likelihood. */
   limit: number;
+};
+
+/** The two sides' counts: per group (parallel to the labels), and in total. */
+export type KeynessCounts = {
+  /** Each group's occurrences in the target subcorpus. */
+  target: ArrayLike<number>;
+  /** Each group's occurrences in the reference subcorpus. */
+  reference: ArrayLike<number>;
+  /** Total tokens in the target subcorpus (the rate denominator); not 0. */
+  targetTokens: number;
+  /** Total tokens in the reference subcorpus; not 0. */
+  referenceTokens: number;
 };
 
 export type KeynessRow = {
@@ -59,156 +67,17 @@ export type KeynessRow = {
   logRatio: number;
 };
 
-export type KeynessResult = {
-  /** Total tokens in the target subcorpus (the rate denominator). */
-  targetTokens: number;
-  /** Total tokens in the reference subcorpus. */
-  referenceTokens: number;
-  /** Over-represented terms, ranked by log-likelihood descending. */
-  rows: KeynessRow[];
-};
-
-/** Per-unit partition: 0 = out of scope, 1 = target, 2 = reference. */
-export const OUT = 0;
-export const TARGET = 1;
-export const REFERENCE = 2;
-
-/** The groups an occurrence counts under, keyed by the group's label. */
-type Grouper = {
-  labels: string[];
-  /** The group ids a posting (surface id + its resolved reading) contributes
-   * to — usually one, more for a contraction counted at the lemma level. */
-  groupsFor: (id: number, reading: number) => number[];
-};
-
 /**
- * The grouping for a keyness mode. `exact` counts each occurrence under its
- * printed surface, independent of reading. `form` and `lemma` both count under
- * the resolved reading's citation lemma(s) — the two collapsed now that the
- * register supplies curated lemmas (a surface's occurrences can count under
- * different lemmas as their readings resolve; a contraction counts under each of
- * its words' lemmas). Labels are the corpus's distinct lemma words.
+ * Score the keyness of every term from the two sides' counts: the terms
+ * over-represented in the target, ranked by log-likelihood descending. Pure:
+ * the serve layer sums the count tables and supplies the group labels.
  */
-export const grouping = (
-  artefacts: ServeArtefacts,
-  mode: KeyMode,
-): Grouper => {
-  const { vocab, lemmas } = artefacts;
-  if (mode === "exact") {
-    return { labels: vocab.surfaces, groupsFor: (id) => [id] };
-  }
-  const index = new Map(lemmas.map((lemma, group) => [lemma, group]));
-  return {
-    labels: lemmas,
-    groupsFor: (id, reading) =>
-      readingOf(vocab, id, reading).map((word) => index.get(word.lemma)!),
-  };
-};
-
-/**
- * A static surface -> group map at a mode's level, grouping each surface by its
- * *default* reading (its first lemma word for `lemma`/`form`, its own spelling
- * for `exact`). For consumers that count over the surface-keyed token stream
- * (collocations, whose `tokens.bin` carries no per-occurrence reading), where a
- * surface's default reading is the right approximation.
- */
-export const surfaceGroups = (
-  artefacts: ServeArtefacts,
-  mode: KeyMode,
-): { groupOf: Int32Array; labels: string[] } => {
-  const { vocab, lemmas } = artefacts;
-  const surfaces = vocab.surfaces.length;
-  const groupOf = new Int32Array(surfaces);
-  if (mode === "exact") {
-    for (let id = 0; id < surfaces; id++) groupOf[id] = id;
-    return { groupOf, labels: vocab.surfaces };
-  }
-  const index = new Map(lemmas.map((lemma, group) => [lemma, group]));
-  for (let id = 0; id < surfaces; id++) {
-    groupOf[id] = index.get(vocab.readings[id][0][0].lemma)!;
-  }
-  return { groupOf, labels: lemmas };
-};
-
-/**
- * Accumulate every occurrence into the target/reference tallies for the group(s)
- * of its resolved reading, honouring the unit partition and skipping any unit in
- * `skip` (used to omit overlay-covered units from the primary index when
- * counting original).
- */
-const tally = (
-  postings: Postings,
-  groupsFor: Grouper["groupsFor"],
-  scope: Int8Array,
-  target: Float64Array,
-  reference: Float64Array,
-  skip?: Set<number>,
-): void => {
-  const { offsets, pairs, readings } = postings;
-  const surfaces = offsets.length - 1;
-  for (let id = 0; id < surfaces; id++) {
-    for (let p = offsets[id]; p < offsets[id + 1]; p++) {
-      const unit = pairs[p * 2];
-      if (skip !== undefined && skip.has(unit)) continue;
-      const where = scope[unit];
-      if (where === OUT) continue;
-      for (const group of groupsFor(id, readings[p])) {
-        if (where === TARGET) target[group]++;
-        else reference[group]++;
-      }
-    }
-  }
-};
-
-const LOG2 = Math.log(2);
-
-/** A term's contribution to G²: 0 when it never occurs on that side. */
-const llTerm = (observed: number, expected: number): number =>
-  observed === 0 ? 0 : observed * Math.log(observed / expected);
-
-const round2 = (n: number): number => Math.round(n * 100) / 100;
-
-/**
- * Score the keyness of every term given the unit partition. Pure over the
- * artefacts: the serve layer builds `scope` from request parameters and reads
- * back the ranked rows.
- */
-export const keyness = async (
-  artefacts: ServeArtefacts,
-  scope: Int8Array,
+export const keyness = (
+  labels: string[],
+  counts: KeynessCounts,
   options: KeynessOptions,
-): Promise<KeynessResult> => {
-  const { units, affectedUnits } = artefacts;
-
-  let targetTokens = 0;
-  let referenceTokens = 0;
-  for (let unit = 0; unit < scope.length; unit++) {
-    const where = scope[unit];
-    if (where === TARGET) targetTokens += units.tokenCount[unit];
-    else if (where === REFERENCE) referenceTokens += units.tokenCount[unit];
-  }
-  // No comparison is possible without text on both sides.
-  if (targetTokens === 0 || referenceTokens === 0) {
-    return { targetTokens, referenceTokens, rows: [] };
-  }
-
-  // The tally walks every posting in the corpus, so it needs the whole index.
-  const [postings, overlayPostings] = await Promise.all([
-    artefacts.postings.whole(),
-    artefacts.overlayPostings.whole(),
-  ]);
-  const { groupsFor, labels } = grouping(artefacts, options.mode);
-  const target = new Float64Array(labels.length);
-  const reference = new Float64Array(labels.length);
-  if (options.version === "original") {
-    // The overlay carries original-version postings for the edited units; take
-    // those units from it and the rest from the primary index (mirrors search).
-    tally(postings, groupsFor, scope, target, reference, affectedUnits);
-    tally(overlayPostings, groupsFor, scope, target, reference);
-  } else {
-    tally(postings, groupsFor, scope, target, reference);
-  }
-
+): KeynessRow[] => {
+  const { target, reference, targetTokens, referenceTokens } = counts;
   const total = targetTokens + referenceTokens;
   const rows: KeynessRow[] = [];
   for (let group = 0; group < labels.length; group++) {
@@ -243,9 +112,38 @@ export const keyness = async (
     // terms are distinct group labels, so they never tie.
     (x.term < y.term ? -1 : 1)
   );
-  return {
-    targetTokens,
-    referenceTokens,
-    rows: rows.slice(0, options.limit),
-  };
+  return rows.slice(0, options.limit);
 };
+
+/**
+ * A static surface -> group map at a mode's level, grouping each surface by its
+ * *default* reading (its first lemma word for `lemma`/`form`, its own spelling
+ * for `exact`). For consumers that count over the surface-keyed token stream
+ * (collocations, whose `tokens.bin` carries no per-occurrence reading), where a
+ * surface's default reading is the right approximation.
+ */
+export const surfaceGroups = (
+  artefacts: ServeArtefacts,
+  mode: KeyMode,
+): { groupOf: Int32Array; labels: string[] } => {
+  const { vocab, lemmas } = artefacts;
+  const surfaces = vocab.surfaces.length;
+  const groupOf = new Int32Array(surfaces);
+  if (mode === "exact") {
+    for (let id = 0; id < surfaces; id++) groupOf[id] = id;
+    return { groupOf, labels: vocab.surfaces };
+  }
+  const index = new Map(lemmas.map((lemma, group) => [lemma, group]));
+  for (let id = 0; id < surfaces; id++) {
+    groupOf[id] = index.get(vocab.readings[id][0][0].lemma)!;
+  }
+  return { groupOf, labels: lemmas };
+};
+
+const LOG2 = Math.log(2);
+
+/** A term's contribution to G²: 0 when it never occurs on that side. */
+const llTerm = (observed: number, expected: number): number =>
+  observed === 0 ? 0 : observed * Math.log(observed / expected);
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;

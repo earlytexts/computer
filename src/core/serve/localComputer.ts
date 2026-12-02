@@ -18,6 +18,7 @@ import {
   createTokenStore,
   createTopicsStore,
 } from "./store.ts";
+import { createCountStore } from "./counts.ts";
 import { type Page, pageJson, type Pages } from "./pages.ts";
 import { once, type Tables } from "./tables.ts";
 import {
@@ -51,6 +52,7 @@ export const localComputer = (
   );
   const similarStore = createSimilarStore(blobs);
   const topics = createTopicsStore(blobs);
+  const counts = createCountStore(blobs, tables.manifest);
 
   return {
     catalogue: async () => pageJson(await pages.catalogue()),
@@ -88,9 +90,14 @@ export const localComputer = (
     concordance: async (params) =>
       concordanceResponse(await store(), await tables.analysis(), params),
     keywords: async (params) =>
-      keywordsResponse(await tables.analysis(), params),
+      keywordsResponse(await tables.manifest(), counts, params),
     collocations: async (params) =>
-      collocationsResponse(await tokens(), await tables.analysis(), params),
+      collocationsResponse(
+        await tokens(),
+        await tables.analysis(),
+        counts,
+        params,
+      ),
     similar: async (params) =>
       similarResponse(similarStore, await tables.manifest(), params),
     topics: async (params) =>

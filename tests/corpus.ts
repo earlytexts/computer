@@ -448,6 +448,62 @@ export const possessiveCorpus = (): Record<string, string> => {
   return files;
 };
 
+/* ------------------------- the exempt corpus ------------------------- */
+
+/**
+ * Two authors for keywords over an exempt name. "colour" is registered only as
+ * a respelling of "color", so its lemma is "color"; the exempt `[p:Colour]`
+ * reads as itself, "colour", which no register reading has as a lemma. The
+ * second author is the reference side and never uses the word.
+ */
+export const exemptCorpus = (): Record<string, string> => {
+  const files = corpus()
+    .author("hue", { forename: "Hue", surname: "Painter" })
+    .work("hue", "tint", {
+      title: "Of Tints",
+      breadcrumb: "Tints",
+      canonical: "1700",
+    })
+    .edition(
+      "hue",
+      "tint",
+      "1700",
+      {
+        imported: true,
+        title: "Of Tints",
+        breadcrumb: "Tints",
+        published: [1700],
+      },
+      `{#1}
+The colour of [p:Colour] and the colour of things.`,
+    )
+    .author("oth", { forename: "Oth", surname: "Er" })
+    .work("oth", "plain", {
+      title: "Plain Words",
+      breadcrumb: "Plain",
+      canonical: "1700",
+    })
+    .edition(
+      "oth",
+      "plain",
+      "1700",
+      {
+        imported: true,
+        title: "Plain Words",
+        breadcrumb: "Plain",
+        published: [1700],
+      },
+      `{#1}
+Plain words of other things, and of the same things again.`,
+    )
+    .build();
+  files[`${CORPUS_ROOT}/data/dictionary/c.json`] = JSON.stringify({
+    "color": null,
+    "colour": "color",
+  });
+  return files;
+};
+
 /* ------------------------ the co-author corpus ----------------------- */
 
 // A two-letter correspondence: each letter (section) overrides the work's

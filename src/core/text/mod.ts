@@ -39,17 +39,18 @@ export {
 export type { MatchLevel, SearchHit, SearchOptions } from "./search.ts";
 
 /* keyness (statistical over-representation) */
-export { keyness, OUT, REFERENCE, TARGET } from "./keywords.ts";
+export { keyness } from "./keywords.ts";
 export type {
   KeyMode,
+  KeynessCounts,
   KeynessOptions,
-  KeynessResult,
   KeynessRow,
 } from "./keywords.ts";
 
 /* collocations (positional co-occurrence) */
-export { collocations, IN_SCOPE } from "./collocations.ts";
+export { collocations } from "./collocations.ts";
 export type {
+  CollocationCounts,
   CollocationOptions,
   CollocationResult,
   CollocationRow,

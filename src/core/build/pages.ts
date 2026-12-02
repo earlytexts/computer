@@ -122,16 +122,16 @@ const renderEdition = async (
     [],
     (v) => fullTextResponse(store, authors, work, edition, v),
   );
-  for (const path of sectionPaths(edition.sections)) {
+  for (const section of everySection(edition.sections)) {
     await add(
       "section",
-      path,
-      (v) => sectionResponse(store, authors, work, edition, path, v),
+      section.path,
+      (v) => sectionResponse(store, authors, work, edition, section, v),
     );
     await add(
       "sectionFullText",
-      path,
-      (v) => sectionFullTextResponse(store, authors, work, edition, path, v),
+      section.path,
+      (v) => sectionFullTextResponse(store, authors, work, edition, section, v),
     );
   }
   return pages;
@@ -187,9 +187,9 @@ const concat = (parts: Uint8Array[], length: number): Uint8Array => {
   return out;
 };
 
-/** Every section's path, depth-first. */
-const sectionPaths = (sections: SkeletonSection[]): string[][] =>
-  sections.flatMap((s) => [s.path, ...sectionPaths(s.children)]);
+/** Every section, depth-first. */
+const everySection = (sections: SkeletonSection[]): SkeletonSection[] =>
+  sections.flatMap((s) => [s, ...everySection(s.children)]);
 
 /** A pack: its index (page key → [offset, length] after it), then the pages. */
 const pack = (
