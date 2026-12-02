@@ -18,14 +18,23 @@
  * with no overlap (cosine 0) are dropped rather than reported as a tie at the
  * bottom.
  *
- * Pure over the DTM: the serve layer resolves the request to the target's
- * document rows and partitions the rest of the corpus into the candidate items
- * (`groupDocs`, one entry per result item, each a list of its document rows),
- * then reads back the ranked rows. The vectors never leave the server — only an
- * opaque score does, the same opacity as the search score.
+ * Pure over the DTM. The corpus is small enough (a few thousand documents) for
+ * the build to rank every possible target exhaustively, so this runs at build
+ * time only (buildSimilarity): for each target it resolves the document rows
+ * (`targetDocs`), partitions the rest of the corpus into the candidate items
+ * (`similarCandidates`), and stores the top `MAX_SIMILAR` ranked rows. A request
+ * resolves its target the same way (`resolveTargetEdition`, `similarKey`) and
+ * reads back the head of that list; because the ranking is a total order, the
+ * head of the top 200 is exactly the top N. The vectors never leave the build —
+ * only an opaque score does, the same opacity as the search score.
  */
 
-import type { Dtm } from "../artefacts.ts";
+import type { DocRef, Dtm, EditionRef } from "../artefacts.ts";
+import type { SimilarLevel } from "../../types.ts";
+import { writtenBy } from "./search.ts";
+
+/** The most items a similarity query returns, and so the most the build stores. */
+export const MAX_SIMILAR = 200;
 
 export type SimilarOptions = {
   /** Maximum rows to return, after ranking by similarity. */
@@ -97,4 +106,91 @@ export const similar = (
 
   rows.sort((x, y) => y.score - x.score || x.group - y.group);
   return rows.slice(0, options.limit);
+};
+
+/** The key a target's stored ranking is filed under. */
+export const similarKey = (
+  level: SimilarLevel,
+  edition: number,
+  sectionKey: string,
+): string => `${level}\t${edition}\t${sectionKey}`;
+
+/**
+ * Resolve a similarity/topic target's edition: the named printing, or the work's
+ * canonical edition when omitted (the work level always takes the canonical
+ * printing). The author is any of the work's authors or its host slug (see
+ * `writtenBy`). Returns the edition's manifest index and its year slug, or
+ * undefined when the author/work/edition is absent. Shared by `similar` and `topicMix`.
+ */
+export const resolveTargetEdition = (
+  editions: EditionRef[],
+  author: string,
+  work: string,
+  level: SimilarLevel,
+  edition?: string,
+): { index: number; slug: string } | undefined => {
+  const want = level === "work" ? undefined : edition;
+  const index = editions.findIndex((ref) =>
+    writtenBy(ref, author) && ref.work === work &&
+    (want === undefined ? ref.canonical : ref.edition === want)
+  );
+  return index === -1 ? undefined : { index, slug: editions[index].edition };
+};
+
+/**
+ * The document rows making up a target: the one matching section at the section
+ * level, or every section of the target edition at the edition/work level (the
+ * caller aggregates them). Works over either the DTM's or the topic model's docs.
+ */
+export const targetDocs = (
+  docs: ArrayLike<DocRef>,
+  edition: number,
+  level: SimilarLevel,
+  sectionKey: string,
+): number[] => {
+  const rows: number[] = [];
+  for (let d = 0; d < docs.length; d++) {
+    if (docs[d].edition !== edition) continue;
+    if (level === "section" && docs[d].sectionPath !== sectionKey) continue;
+    rows.push(d);
+  }
+  return rows;
+};
+
+/**
+ * The candidate items for a target in `target`'s work: the documents of the
+ * canonical editions (the result universe), minus the target's own work (the
+ * same host slug and work slug, so however the request named its author),
+ * grouped at the chosen level. `groupDocs[g]` lists group g's document rows
+ * (what `similar` scores); `firstDoc[g]` is its first row, which identifies the
+ * item (its edition, and at the section level its section).
+ */
+export const similarCandidates = (
+  docs: ArrayLike<DocRef>,
+  editions: EditionRef[],
+  level: SimilarLevel,
+  target: EditionRef,
+): { groupDocs: number[][]; firstDoc: number[] } => {
+  const groupDocs: number[][] = [];
+  const firstDoc: number[] = [];
+  const groupOf = new Map<string, number>();
+  for (let d = 0; d < docs.length; d++) {
+    const ref = editions[docs[d].edition];
+    if (!ref.canonical) continue;
+    if (ref.hostSlug === target.hostSlug && ref.work === target.work) continue;
+    const key = level === "work"
+      ? `${ref.hostSlug}/${ref.work}`
+      : level === "edition"
+      ? `${docs[d].edition}`
+      : `${d}`;
+    let g = groupOf.get(key);
+    if (g === undefined) {
+      g = groupDocs.length;
+      groupOf.set(key, g);
+      groupDocs.push([]);
+      firstDoc.push(d);
+    }
+    groupDocs[g].push(d);
+  }
+  return { groupDocs, firstDoc };
 };

@@ -5,8 +5,9 @@
  * adapter does the disk writes.
  *
  * The invariant everything rests on: text.txt is exactly markit's extracted
- * text over blocks.jsonl, and every offset in tokens.bin/units.json points
- * into it. The pipeline version (extraction + tokenizer) is stamped into the
+ * text over blocks.jsonl, and every character offset in the unit table points
+ * into it; the token stream (tokens.bin) holds the same tokens the postings'
+ * positions count. The pipeline version (extraction + tokenizer) is stamped into the
  * manifest; artefacts from another version are never served.
  */
 
@@ -22,11 +23,20 @@ import {
   sectionTree,
   type Work,
 } from "./catalogue.ts";
-import type { AuthorMeta, EditionMeta, WorkMeta } from "../../types.ts";
+import type {
+  AuthorMeta,
+  EditionMeta,
+  SimilarLevel,
+  WorkMeta,
+} from "../../types.ts";
 import {
   extractText,
   hasEditorial,
+  MAX_SIMILAR,
   resolveTokenReadings,
+  similar,
+  similarCandidates,
+  similarKey,
   surfaceReadings,
   tokenize,
 } from "../text/mod.ts";
@@ -39,16 +49,20 @@ import {
   type DocRef,
   type Dtm,
   type EditionRef,
+  type Manifest,
   PIPELINE_VERSION,
   type Postings,
   READING_EXEMPT,
   readingOf,
+  type Similarity,
   type SkeletonSection,
   type Topics,
   type TopicTerm,
   type UnitTable,
   type Vocab,
 } from "../artefacts.ts";
+import { buildCounts } from "./counts.ts";
+import { buildQueryIndex } from "./queryIndex.ts";
 
 /* ------------------------------- build ------------------------------- */
 
@@ -374,6 +388,76 @@ const topicColumns = (
 };
 
 /**
+ * Rank every similarity target in advance (see text/similar.ts): each section,
+ * each edition, and each canonical edition as its whole work. A target whose
+ * documents carry no indexed text gets no entry, which the serve side reads
+ * as not found. Each target scans every candidate's non-zeros once, so the
+ * whole pass is O(targets × non-zeros): seconds, at build time.
+ *
+ * The section titles come from each document's first unit, the same unit that
+ * named the document in buildDtm.
+ */
+export const buildSimilarity = (
+  dtm: Dtm,
+  editions: EditionRef[],
+  units: UnitTable,
+): Similarity => {
+  const titleOf = new Map<string, string>();
+  for (let u = 0; u < units.edition.length; u++) {
+    const key = `${units.edition[u]}\t${units.sectionPath[u]}`;
+    if (!titleOf.has(key)) titleOf.set(key, units.sectionTitle[u]);
+  }
+  const docs = dtm.docs.map((doc) => ({
+    ...doc,
+    title: titleOf.get(`${doc.edition}\t${doc.sectionPath}`)!,
+  }));
+  const editionDocs: number[][] = editions.map(() => []);
+  dtm.docs.forEach((doc, d) => editionDocs[doc.edition].push(d));
+
+  // The candidate groups depend only on the level and the excluded work, so
+  // they are shared by every target of that work.
+  const candidates = new Map<string, ReturnType<typeof similarCandidates>>();
+  const candidatesFor = (level: SimilarLevel, target: EditionRef) => {
+    const key = `${level}\t${target.hostSlug}\t${target.work}`;
+    let found = candidates.get(key);
+    if (found === undefined) {
+      found = similarCandidates(dtm.docs, editions, level, target);
+      candidates.set(key, found);
+    }
+    return found;
+  };
+
+  const targets: Similarity["targets"] = {};
+  const pairs: number[] = [];
+  const hasText = (d: number) => dtm.rowPtr[d] < dtm.rowPtr[d + 1];
+  const rank = (
+    level: SimilarLevel,
+    edition: number,
+    sectionKey: string,
+    rows: number[],
+  ) => {
+    if (!rows.some(hasText)) return;
+    const { groupDocs, firstDoc } = candidatesFor(level, editions[edition]);
+    const ranked = similar(dtm, rows, groupDocs, { limit: MAX_SIMILAR });
+    targets[similarKey(level, edition, sectionKey)] = [
+      pairs.length / 2,
+      ranked.length,
+    ];
+    for (const row of ranked) {
+      pairs.push(firstDoc[row.group], Math.round(row.score * 10000));
+    }
+  };
+
+  editions.forEach((ref, e) => {
+    const rows = editionDocs[e];
+    for (const d of rows) rank("section", e, dtm.docs[d].sectionPath, [d]);
+    rank("edition", e, "", rows);
+    if (ref.canonical) rank("work", e, "", rows);
+  });
+  return { docs, targets, pairs: Uint32Array.from(pairs) };
+};
+
+/**
  * Train a topic model on the document-term matrix by non-negative matrix
  * factorisation (item 4 of the roadmap). NMF is the natural partner to a TF-IDF
  * matrix: it factors V (docs × lemmas) into two non-negative parts, V ≈ W·H, with
@@ -665,10 +749,15 @@ export const buildArtefacts = (
     text: string;
     blockLines: Uint8Array[];
     bytes: number;
-    tokens: number[]; // (tempId, charOffset) pairs
   };
   const accumulators = new Map<number, EditionAccumulator>();
   let totalTokens = 0;
+  // Every unit's tokens as interim surface ids, in unit order (tokens.bin).
+  const tokenStream: number[] = [];
+  // The original text's tokens of the units in the overlay, in unit order
+  // (tokens-original.bin), and how many each unit has.
+  const originalStream: number[] = [];
+  const originalTokenCounts: number[] = [];
 
   // Block (by identity) -> its unit index. Composite editions splice the same
   // child block objects into several parents, so this resolves a borrowed
@@ -688,7 +777,6 @@ export const buildArtefacts = (
           text: "",
           blockLines: [],
           bytes: 0,
-          tokens: [],
         };
         accumulators.set(editionIdx, acc);
       }
@@ -727,7 +815,7 @@ export const buildArtefacts = (
           isCapital(text[token.start]),
           readingOf[position],
         );
-        acc.tokens.push(tempId, units.blobOffset[unitIndex] + token.start);
+        tokenStream.push(tempId);
       }
       totalTokens += tokens.length;
 
@@ -744,6 +832,7 @@ export const buildArtefacts = (
           dictionary,
           overrides,
         );
+        originalTokenCounts.push(originalTokens.length);
         for (let position = 0; position < originalTokens.length; position++) {
           const token = originalTokens[position];
           // intern() without record(): the surface enters the vocabulary so
@@ -754,6 +843,7 @@ export const buildArtefacts = (
           // manuscript layer. Do not replace this with record() without updating
           // the statistical semantics throughout.
           const tempId = intern(fold(token.text));
+          originalStream.push(tempId);
           overlayPostings[tempId].push(
             unitIndex,
             isCapital(originalText[token.start])
@@ -836,12 +926,7 @@ export const buildArtefacts = (
   const overlay = packPostings(overlayPostings, overlayReadings);
 
   const editions: BuiltEdition[] = [...accumulators.values()].map((acc) => {
-    const tokens = new Uint32Array(acc.tokens.length);
-    for (let i = 0; i < acc.tokens.length; i += 2) {
-      tokens[i] = tempToFinal[acc.tokens[i]];
-      tokens[i + 1] = acc.tokens[i + 1];
-    }
-    return { ...acc.ref, text: acc.text, blockLines: acc.blockLines, tokens };
+    return { ...acc.ref, text: acc.text, blockLines: acc.blockLines };
   });
 
   // The metadata tree and per-edition skeletons, built from the composed
@@ -874,33 +959,46 @@ export const buildArtefacts = (
   // several authors), so its size is the distinct work count.
   const works = seenWorks.size;
   const dtm = buildDtm(vocab, units, postings);
-  return {
-    manifest: {
-      pipelineVersion: PIPELINE_VERSION,
-      builtAt: new Date().toISOString(),
-      corpus,
-      stats: {
-        authors: catalogue.authors.length,
-        works,
-        editions: editionRefs.length,
-        units: units.edition.length,
-        tokens: totalTokens,
-        surfaces: surfaces.length,
-        spellings: spellingSet.size,
-        lemmas: lemmaSet.size,
-      },
-      editionSlugs: catalogueArtefact.editionSlugs,
-      editions: editionRefs,
-      warnings,
+  const manifest: Manifest = {
+    pipelineVersion: PIPELINE_VERSION,
+    builtAt: new Date().toISOString(),
+    corpus,
+    stats: {
+      authors: catalogue.authors.length,
+      works,
+      editions: editionRefs.length,
+      units: units.edition.length,
+      tokens: totalTokens,
+      surfaces: surfaces.length,
+      spellings: spellingSet.size,
+      lemmas: lemmaSet.size,
     },
-    catalogue: catalogueArtefact,
-    vocab,
+    editionSlugs: catalogueArtefact.editionSlugs,
+    editions: editionRefs,
+    warnings,
+  };
+  const source = {
+    manifest,
     units,
+    vocab,
     postings,
     overlayPostings: overlay,
     affectedUnits,
+  };
+  return {
+    ...source,
+    catalogue: catalogueArtefact,
     editions,
+    tokens: Uint32Array.from(tokenStream, (tempId) => tempToFinal[tempId]),
+    originalTokens: Uint32Array.from(
+      originalStream,
+      (tempId) => tempToFinal[tempId],
+    ),
+    originalTokenCounts,
     dtm,
+    similarity: buildSimilarity(dtm, editionRefs, units),
     topics: buildTopics(dtm),
+    counts: buildCounts(source),
+    queryIndex: buildQueryIndex(vocab, postings, overlay),
   };
 };

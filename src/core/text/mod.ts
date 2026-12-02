@@ -34,29 +34,43 @@ export {
   parseQuery,
   scopeEditions,
   search,
-  surfaceIds,
+  wordList,
 } from "./search.ts";
-export type { MatchLevel, SearchHit, SearchOptions } from "./search.ts";
+export type {
+  MatchLevel,
+  SearchHit,
+  SearchOptions,
+  WordList,
+} from "./search.ts";
 
 /* keyness (statistical over-representation) */
-export { keyness, OUT, REFERENCE, TARGET } from "./keywords.ts";
+export { keyness } from "./keywords.ts";
 export type {
   KeyMode,
+  KeynessCounts,
   KeynessOptions,
-  KeynessResult,
   KeynessRow,
 } from "./keywords.ts";
 
 /* collocations (positional co-occurrence) */
-export { collocations, IN_SCOPE } from "./collocations.ts";
+export { collocations } from "./collocations.ts";
 export type {
+  CollocationCounts,
+  CollocationGroups,
   CollocationOptions,
   CollocationResult,
   CollocationRow,
 } from "./collocations.ts";
 
 /* similarity (cosine over the TF-IDF document vectors) */
-export { similar } from "./similar.ts";
+export {
+  MAX_SIMILAR,
+  resolveTargetEdition,
+  similar,
+  similarCandidates,
+  similarKey,
+  targetDocs,
+} from "./similar.ts";
 export type { SimilarOptions, SimilarRow } from "./similar.ts";
 
 /* topic models (aggregating the NMF document-topic mix) */
@@ -66,5 +80,5 @@ export { aggregateMix } from "./topics.ts";
 export { diffBlocks, diffToBlocks } from "./diff.ts";
 export { alignSections, findSectionByKey } from "./compare.ts";
 export type { AlignedSection, SectionNode } from "./compare.ts";
-export { compareLines, lineParts } from "./concordance.ts";
+export { compareKeys, lineParts, recordKey } from "./concordance.ts";
 export type { Sort } from "./concordance.ts";

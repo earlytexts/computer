@@ -448,6 +448,97 @@ export const possessiveCorpus = (): Record<string, string> => {
   return files;
 };
 
+/* ------------------------- the exempt corpus ------------------------- */
+
+/**
+ * Two authors for keywords over an exempt name. "colour" is registered only as
+ * a respelling of "color", so its lemma is "color"; the exempt `[p:Colour]`
+ * reads as itself, "colour", which no register reading has as a lemma. The
+ * second author is the reference side and never uses the word.
+ */
+export const exemptCorpus = (): Record<string, string> => {
+  const files = corpus()
+    .author("hue", { forename: "Hue", surname: "Painter" })
+    .work("hue", "tint", {
+      title: "Of Tints",
+      breadcrumb: "Tints",
+      canonical: "1700",
+    })
+    .edition(
+      "hue",
+      "tint",
+      "1700",
+      {
+        imported: true,
+        title: "Of Tints",
+        breadcrumb: "Tints",
+        published: [1700],
+      },
+      `{#1}
+The colour of [p:Colour] and the colour of things.`,
+    )
+    .author("oth", { forename: "Oth", surname: "Er" })
+    .work("oth", "plain", {
+      title: "Plain Words",
+      breadcrumb: "Plain",
+      canonical: "1700",
+    })
+    .edition(
+      "oth",
+      "plain",
+      "1700",
+      {
+        imported: true,
+        title: "Plain Words",
+        breadcrumb: "Plain",
+        published: [1700],
+      },
+      `{#1}
+Plain words of other things, and of the same things again.`,
+    )
+    .build();
+  files[`${CORPUS_ROOT}/data/dictionary/c.json`] = JSON.stringify({
+    "color": null,
+    "colour": "color",
+  });
+  return files;
+};
+
+/* -------------------------- the sort corpus -------------------------- */
+
+/**
+ * Concordance context sorts. Three "Of the same kind …" occurrences share their
+ * three nearest right-hand words and differ only at the fourth (two of them not
+ * even there), so ordering them needs the full context and then position. A
+ * correction makes the original text's order differ: "zeal" sorts after "the",
+ * where the edited "ardour" sorts before it.
+ */
+export const sortCorpus = (): Record<string, string> =>
+  corpus()
+    .author("srt", { forename: "Sor", surname: "Ter" })
+    .work("srt", "kinds", {
+      title: "Of Kinds",
+      breadcrumb: "Kinds",
+      canonical: "1700",
+    })
+    .edition(
+      "srt",
+      "kinds",
+      "1700",
+      {
+        imported: true,
+        title: "Of Kinds",
+        breadcrumb: "Kinds",
+        published: [1700],
+      },
+      `{#1}
+Of [-zeal-][+ardour+] much.
+
+{#2}
+Of the same kind zeta. Of the same kind alpha. Of the same kind alpha.`,
+    )
+    .build();
+
 /* ------------------------ the co-author corpus ----------------------- */
 
 // A two-letter correspondence: each letter (section) overrides the work's
@@ -835,6 +926,33 @@ export const emptyCorpus = (): Record<string, string> =>
       published: [1700],
     })
     .build();
+
+/**
+ * A work whose editions are named by year spans as well as single years (the
+ * corpus allows `1739-40` and `1739-1740` beside `1742a`), the canonical one a
+ * plain year, so a span must be named in the URL to be reached.
+ */
+export const spanCorpus = (): Record<string, string> => {
+  const body = (word: string) =>
+    `## 1\n\n[metadata]\ntitle = "One"\nbreadcrumb = "One"\n\n{#1}\n${word} text.`;
+  const meta = {
+    imported: true,
+    title: "A Spanned Work",
+    breadcrumb: "Spanned",
+    published: [1739],
+  };
+  return corpus()
+    .author("span", { forename: "Sam", surname: "Span" })
+    .work("span", "w", {
+      title: "A Spanned Work",
+      breadcrumb: "Spanned",
+      canonical: "1745",
+    })
+    .edition("span", "w", "1739-40", meta, body("abbreviated"))
+    .edition("span", "w", "1739-1740", meta, body("full"))
+    .edition("span", "w", "1745", meta, body("plain"))
+    .build();
+};
 
 /* ---------------------- branch-coverage corpora ---------------------- */
 

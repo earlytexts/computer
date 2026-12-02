@@ -3,8 +3,7 @@
  * faked: an R2 bucket over the built test artefacts under a build prefix, a
  * Cache API, an execution context, and the rate-limiting binding. These pin
  * what the Worker adds over createHandler — the build prefix, whole-response
- * caching keyed by build, the 503 for the tallies a Worker cannot hold, and
- * the binding-backed rate limit. `wrangler dev` covers the real runtime.
+ * caching keyed by build (successes only), and the binding-backed rate limit. `wrangler dev` covers the real runtime.
  */
 
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -12,6 +11,7 @@ import type { CacheLike, R2BucketLike } from "../src/core/blobs.ts";
 import type { WorkerEnv } from "../src/config.ts";
 import worker, { createWorker, type WorkerContext } from "../src/worker.ts";
 import { testData } from "./helpers.ts";
+import { gunzip } from "../src/core/pages.ts";
 
 /** A fake R2 bucket serving the test artefacts under `builds/<id>/`. */
 const bucketFor = async (buildId: string) => {
@@ -38,9 +38,12 @@ const bucketFor = async (buildId: string) => {
 };
 
 /** An in-memory Cache API (keyed by URL), with an optional failing put. */
-const memoryCache = (failPuts = false): CacheLike => {
+const memoryCache = (
+  failPuts = false,
+): CacheLike & { size: () => number } => {
   const entries = new Map<string, Response>();
   return {
+    size: () => entries.size,
     match: (request) =>
       Promise.resolve(entries.get(request.url)?.clone() ?? undefined),
     put: (request, response) => {
@@ -61,6 +64,16 @@ const context = () => {
 const get = (path: string, headers: Record<string, string> = {}) =>
   new Request(`https://api.example${path}`, { headers });
 
+/** A response's JSON, decoded first when it went out gzipped. */
+const json = async (response: Response) => {
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return JSON.parse(new TextDecoder().decode(
+    response.headers.get("content-encoding") === "gzip"
+      ? await gunzip(bytes)
+      : bytes,
+  ));
+};
+
 Deno.test("the worker serves a build from R2 and caches whole responses", async () => {
   const { bucket, reads } = await bucketFor("b1");
   const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b1" };
@@ -69,7 +82,7 @@ Deno.test("the worker serves a build from R2 and caches whole responses", async 
 
   const first = await w.fetch(get("/catalogue"), env, ctx);
   assertEquals(first.status, 200);
-  const body = await first.json();
+  const body = await json(first);
   assert(body.authors.length > 0);
   await settle();
 
@@ -77,7 +90,7 @@ Deno.test("the worker serves a build from R2 and caches whole responses", async 
   // and the client sees the route's own short cache lifetime.
   const before = reads();
   const second = await w.fetch(get("/catalogue"), env, ctx);
-  assertEquals(await second.json(), body);
+  assertEquals(await json(second), body);
   assertEquals(reads(), before);
   assertEquals(second.headers.get("cache-control"), "public, max-age=300");
   assertEquals(second.headers.get("x-client-cache-control"), null);
@@ -88,30 +101,33 @@ Deno.test("the worker serves a build from R2 and caches whole responses", async 
   assert((await search.json()).total > 0);
 });
 
-Deno.test("the worker answers 503 for the tallies and does not cache failures", async () => {
+Deno.test("the worker answers the tallies from the count tables and caches only successes", async () => {
   const { bucket } = await bucketFor("b2");
   const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b2" };
-  const w = createWorker(() => Promise.resolve(memoryCache()));
+  const cache = memoryCache();
+  const w = createWorker(() => Promise.resolve(cache));
   const { ctx, settle } = context();
   for (
     const path of [
       "/keywords?author=test&work=tw&min=1",
-      "/collocations?q=liberty",
+      "/collocations?q=liberty&min=1",
     ]
   ) {
     const response = await w.fetch(get(path), env, ctx);
-    assertEquals(response.status, 503, path);
-    assert((await response.json()).error.includes("not yet available"));
+    assertEquals(response.status, 200, path);
+    assert((await response.json()).total > 0, path);
   }
   await settle();
-  // Not cached: asking again still reaches the computer (and still 503s).
-  const again = await w.fetch(
-    get("/keywords?author=test&work=tw&min=1"),
-    env,
-    ctx,
-  );
-  assertEquals(again.status, 503);
-  await again.body?.cancel();
+  // A failure is not cached (the cache also holds the R2 reads, which a
+  // second miss on the same route does not repeat).
+  await (await w.fetch(get("/edition/nobody/else"), env, ctx)).body?.cancel();
+  await settle();
+  const cached = cache.size();
+  const missing = await w.fetch(get("/edition/nobody/nothing"), env, ctx);
+  assertEquals(missing.status, 404);
+  await missing.body?.cancel();
+  await settle();
+  assertEquals(cache.size(), cached);
 });
 
 Deno.test("the worker passes non-GET requests (MCP) straight through", async () => {
@@ -168,6 +184,26 @@ Deno.test("the worker rate-limits through the binding, keyed by cf-connecting-ip
   assertEquals(keys, ["203.0.113.1", "203.0.113.9"]);
 });
 
+Deno.test("the worker names its build on every response", async () => {
+  // The sites key their page caches on it (see web/ui's pageCache.ts).
+  const { bucket } = await bucketFor("b7");
+  const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b7" };
+  const w = createWorker(() => Promise.resolve(memoryCache()));
+  const { ctx, settle } = context();
+  const requests = [
+    get("/"),
+    get("/"), // now a cache hit
+    get("/edition/nobody/nothing"), // an error
+    new Request("https://api.example/mcp", { method: "POST", body: "{}" }),
+  ];
+  for (const request of requests) {
+    const response = await w.fetch(request, env, ctx);
+    assertEquals(response.headers.get("x-build-id"), "b7", request.url);
+    await response.body?.cancel();
+    await settle();
+  }
+});
+
 Deno.test("the worker switches build with BUILD_ID, and requires one", async () => {
   const w = createWorker(() => Promise.resolve(memoryCache()));
   const { ctx } = context();
@@ -212,4 +248,21 @@ Deno.test("the default export uses the runtime's Cache API", async () => {
   } finally {
     await caches.delete("computer");
   }
+});
+
+Deno.test("the worker sends reading pages gzipped as stored, cached or not", async () => {
+  const { bucket } = await bucketFor("b1");
+  const env: WorkerEnv = { ARTEFACTS: bucket, BUILD_ID: "b1" };
+  const w = createWorker(() => Promise.resolve(memoryCache()));
+  const { ctx, settle } = context();
+  // Workers decodes for a client that does not take gzip, so the Worker sends
+  // the stored bytes to every client, marked for the runtime to pass through.
+  const first = await w.fetch(get("/authors/test/tw/1"), env, ctx);
+  assertEquals(first.headers.get("content-encoding"), "gzip");
+  const body = await json(first);
+  assertEquals(body.section.path, ["1"]);
+  await settle();
+  const second = await w.fetch(get("/authors/test/tw/1"), env, ctx);
+  assertEquals(second.headers.get("content-encoding"), "gzip");
+  assertEquals(await json(second), body);
 });

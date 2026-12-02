@@ -11,22 +11,26 @@
 
 import type { Block } from "@earlytexts/markit";
 import {
+  ARTEFACT_FILES,
   type AuthorEntry,
   type CatalogueArtefact,
-  type Dtm,
-  DTM_BIN,
-  DTM_JSON,
   editionDir,
   type EditionEntry,
-  parseDtm,
+  type Overlay,
   parseTopics,
   type ReadingTables,
+  SIMILAR_BIN,
+  SIMILAR_JSON,
+  type SimilarDoc,
+  type SimilarIndex,
   type Topics,
   TOPICS_BIN,
   TOPICS_JSON,
+  uint32s,
   type WorkEntry,
 } from "../artefacts.ts";
-import type { Blobs } from "../blobs.ts";
+import { type Blobs, eachRange, required } from "../blobs.ts";
+import { once } from "./memo.ts";
 
 /* --------------------------- block store ----------------------------- */
 
@@ -115,98 +119,136 @@ export const createBlockStore = (
 /* --------------------------- token store ----------------------------- */
 
 /**
- * Reads the ordered token stream for the collocations route, which (unlike the
- * inverted index) needs to know what stands next to a given token. Each
- * edition's tokens.bin is `(surface id, char offset)` Uint32 pairs in reading
- * order; a unit's tokens are the contiguous run after the token counts of the
- * units before it in the edition (units are written in blocks.jsonl order, the
- * order they were tokenized). Whole editions are cached under a small LRU — a
- * collocation query touches only the node word's units, clustered in a handful
- * of editions — and only the surface ids are returned (the char offsets serve
- * future work).
+ * Reads the ordered token stream (tokens.bin) for the routes that need to know
+ * what stands next to a token: the collocation windows and the concordance
+ * sort keys. A unit's tokens are the surface ids after the token counts of the
+ * units before it, so any set of units is a set of byte ranges. They are read
+ * in few, bounded spans (neighbouring units together, at most a few spans held
+ * at once) and handed to a visitor, which keeps what it needs; nothing else is
+ * kept, so a scope of any size is read in bounded memory.
  */
 export type TokenStore = {
-  /** The surface ids of a unit's tokens, in reading order. */
-  unitSurfaces: (unitIndex: number) => Promise<Uint32Array>;
+  /**
+   * Visit each unit's tokens (surface ids, in reading order) in a text
+   * version: the edited text's, or the original's (which differs only in the
+   * units with editorial markup, read from tokens-original.bin). Units are
+   * visited in no set order; the ids are valid only during the visit.
+   */
+  each: (
+    units: number[],
+    visit: (unit: number, surfaces: Uint32Array) => void,
+    version?: "edited" | "original",
+  ) => Promise<void>;
+};
+
+/** How the token stream is read: few requests, bounded spans in flight. */
+const TOKEN_READS = {
+  gap: 64 * 1024,
+  maxReads: 32,
+  maxSpan: 4 * 1024 * 1024,
+  inFlight: 4,
 };
 
 export const createTokenStore = (
-  artefacts: ReadingTables,
+  units: { tokenCount: ArrayLike<number> },
+  overlay: Overlay,
   blobs: Blobs,
-  maxEditions = 8,
 ): TokenStore => {
-  // First token (pair) index of every unit within its edition's stream.
-  const unitTokenStart = new Int32Array(artefacts.units.edition.length);
-  for (const unitIndices of artefacts.editionUnits) {
-    let at = 0;
-    for (const unit of unitIndices) {
-      unitTokenStart[unit] = at;
-      at += artefacts.units.tokenCount[unit];
-    }
-  }
-
-  const cache = new Map<number, Promise<Uint32Array>>();
-  const editionTokens = (editionIndex: number): Promise<Uint32Array> => {
-    const cached = cache.get(editionIndex);
-    if (cached !== undefined) {
-      cache.delete(editionIndex); // reinsert as most-recently-used
-      cache.set(editionIndex, cached);
-      return cached;
-    }
-    const ref = artefacts.manifest.editions[editionIndex];
-    const loading = blobs.get(`${editionDir(ref)}/tokens.bin`).then(
-      (bytes) =>
-        bytes === null
-          ? new Uint32Array(0)
-          // Copy to a fresh buffer so the Uint32 view is always 4-aligned.
-          : new Uint32Array(bytes.slice().buffer),
+  // Byte range of every unit's run in the edited stream, and of each overlay
+  // unit's in the original one.
+  const edited = runs(units.tokenCount);
+  const original = new Map<number, [number, number]>();
+  runs(overlay.tokenCounts).forEach((range, i) =>
+    original.set(overlay.affectedUnits[i], range)
+  );
+  const read = (
+    key: string,
+    wanted: number[],
+    range: (unit: number) => [number, number],
+    visit: (unit: number, surfaces: Uint32Array) => void,
+  ) =>
+    eachRange(
+      blobs,
+      key,
+      wanted.map(range),
+      TOKEN_READS,
+      (i, bytes) => visit(wanted[i], uint32s(bytes)),
     );
-    cache.set(editionIndex, loading);
-    while (cache.size > maxEditions) {
-      cache.delete(cache.keys().next().value!);
-    }
-    return loading;
-  };
-
   return {
-    unitSurfaces: async (unitIndex) => {
-      const words = await editionTokens(artefacts.units.edition[unitIndex]);
-      const count = artefacts.units.tokenCount[unitIndex];
-      const start = unitTokenStart[unitIndex];
-      const surfaces = new Uint32Array(count);
-      for (let k = 0; k < count; k++) surfaces[k] = words[(start + k) * 2];
-      return surfaces;
+    each: async (wanted, visit, version = "edited") => {
+      const fromOriginal = version === "original"
+        ? wanted.filter((unit) => original.has(unit))
+        : [];
+      const rest = fromOriginal.length === 0
+        ? wanted
+        : wanted.filter((unit) => !original.has(unit));
+      await Promise.all([
+        read(ARTEFACT_FILES.tokens, rest, (unit) => edited[unit], visit),
+        read(
+          ARTEFACT_FILES.tokensOriginal,
+          fromOriginal,
+          (unit) => original.get(unit)!,
+          visit,
+        ),
+      ]);
     },
   };
 };
 
-/* ---------------------------- DTM store ------------------------------ */
-
-/**
- * Reads the document-term matrix for the similarity route. Like the tables in
- * tables.ts, the DTM is read on first use, exactly as tokens.bin is — it is large and only the vector
- * routes need it. The whole matrix is parsed once (via parseDtm) and cached for
- * the process: it is read-only and shared by every request, so there is nothing
- * to evict.
- */
-export type DtmStore = {
-  /** The parsed DTM, read and cached on first call. */
-  matrix: () => Promise<Dtm>;
+/** Consecutive runs of these many Uint32 tokens, as byte ranges. */
+const runs = (counts: ArrayLike<number>): [number, number][] => {
+  const out: [number, number][] = [];
+  let at = 0;
+  for (let i = 0; i < counts.length; i++) {
+    out.push([at, counts[i] * 4]);
+    at += counts[i] * 4;
+  }
+  return out;
 };
 
-export const createDtmStore = (blobs: Blobs): DtmStore => {
-  let cached: Promise<Dtm> | undefined;
-  const load = async (): Promise<Dtm> => {
-    const [json, bin] = await Promise.all([
-      blobs.get(DTM_JSON),
-      blobs.get(DTM_BIN),
-    ]);
-    if (json === null || bin === null) {
-      throw new Error("DTM artefact is missing (rebuild the artefacts)");
-    }
-    return parseDtm(json, bin);
+/* -------------------------- similarity store ------------------------- */
+
+/**
+ * Reads the build's precomputed similarity rankings. The index (similar.json:
+ * document labels and where each target's rows sit) is read once and kept;
+ * each request then reads only the rows it returns, by range from
+ * similar.bin.
+ */
+export type SimilarStore = {
+  /**
+   * The first `limit` ranked rows of the target filed under `key`
+   * (`similarKey`), or undefined when the build stored none (the target is
+   * unknown or has no indexed text).
+   */
+  ranked: (
+    key: string,
+    limit: number,
+  ) => Promise<{ doc: SimilarDoc; score: number }[] | undefined>;
+};
+
+export const createSimilarStore = (blobs: Blobs): SimilarStore => {
+  const index = once(async (): Promise<SimilarIndex> =>
+    JSON.parse(required(SIMILAR_JSON, await blobs.getText(SIMILAR_JSON)))
+  );
+  return {
+    ranked: async (key, limit) => {
+      const { docs, targets } = await index();
+      const entry = Object.hasOwn(targets, key) ? targets[key] : undefined;
+      if (entry === undefined) return undefined;
+      const count = Math.min(entry[1], limit);
+      if (count === 0) return [];
+      const words = uint32s(
+        required(
+          SIMILAR_BIN,
+          await blobs.getRange(SIMILAR_BIN, entry[0] * 8, count * 8),
+        ),
+      );
+      return Array.from({ length: count }, (_, i) => ({
+        doc: docs[words[2 * i]],
+        score: words[2 * i + 1] / 10000,
+      }));
+    },
   };
-  return { matrix: () => cached ??= load() };
 };
 
 /* --------------------------- topics store ---------------------------- */
@@ -252,3 +294,19 @@ export const findEditionEntry = (
   editionSlug: string,
 ): EditionEntry | undefined =>
   work.editions.find((e) => e.meta.slug === editionSlug);
+
+/**
+ * Every work keyed by its host path `<hostSlug>/<workSlug>` — a single author's
+ * slug, or a joint slug ("astell-norris") for a co-authored work. This is the
+ * one URL a work lives at; the co-authored work is reached only by its joint
+ * host, not under either author.
+ */
+export const indexHosts = (
+  catalogue: CatalogueArtefact,
+): Map<string, WorkEntry> => {
+  const byHost = new Map<string, WorkEntry>();
+  for (const a of catalogue.authors) {
+    for (const w of a.works) byHost.set(`${w.meta.hostSlug}/${w.meta.slug}`, w);
+  }
+  return byHost;
+};

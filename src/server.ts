@@ -91,10 +91,23 @@ import {
   renderTopics,
 } from "./render.ts";
 import { type Computer, UnavailableError, type Version } from "./types.ts";
+import { gunzip, type PageRoute } from "./core/pages.ts";
+import type { Page, Pages } from "./core/serve/pages.ts";
 
 export type Api = {
   /** The computer the routes call; the same interface MCP and the client use. */
   computer: Computer;
+  /**
+   * The pre-rendered reading pages behind `computer` (serveCore). When given,
+   * the reading routes and the catalogue answer JSON with the stored bytes,
+   * gzipped as stored, instead of serializing the computer's result.
+   */
+  pages?: Pages;
+  /**
+   * Whether the runtime itself decodes a gzipped body for a client that did
+   * not accept gzip (Workers does); otherwise the handler decodes it.
+   */
+  decodesGzip?: boolean;
   /** Per-client in-process token bucket (local serving); omit to disable. */
   rateLimit?: RateLimiterOptions;
   /** Clock for the rate limiter; defaults to `Date.now` (injected in tests). */
@@ -116,12 +129,15 @@ const editedOrOriginal = (p: URLSearchParams): "edited" | "original" =>
   enumParam("version", p.get("version"), SEARCH_VERSIONS) ?? "edited";
 
 /**
- * A year-shaped path segment names an edition (four digits, optional printing
- * letter: `1772`, `1742a`). No section slug ever takes this shape — section
- * slugs are the last dotted segment of a section id (`Hume.THN.1.2` → `2`), so
- * a bare year cannot occur — which is what lets one segment carry either.
+ * A year-shaped path segment names an edition: four digits, optionally a span
+ * to a later year (abbreviated or full), and an optional printing letter —
+ * `1772`, `1742a`, `1739-40`, `1739-1740`. This is the corpus's own rule for
+ * edition slugs (`YEAR` in the corpus's src/fs/paths.ts), mirrored here. No
+ * section slug ever takes this shape — section slugs are the last dotted
+ * segment of a section id (`Hume.THN.1.2` → `2`), so a bare year cannot occur —
+ * which is what lets one segment carry either.
  */
-const EDITION_RE = /^\d{4}[a-z]?$/;
+const EDITION_RE = /^\d{4}(-\d{2,4})?[a-z]?$/;
 
 const HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -268,7 +284,12 @@ const TOPIC_MIX_PARAMS = SIMILAR_PARAMS;
 /** The reading and compare routes take only ?version (and the universal ?format). */
 const VERSION_ONLY = ["version", ...FORMAT] as const;
 
-const route = async (computer: Computer, url: URL): Promise<Response> => {
+const route = async (
+  api: Api,
+  req: Request,
+  url: URL,
+): Promise<Response> => {
+  const { computer, pages } = api;
   const segments = url.pathname.split("/").map(decodeURIComponent)
     .filter((s) => s !== "").map((s) => s.toLowerCase());
   const p = url.searchParams;
@@ -282,6 +303,9 @@ const route = async (computer: Computer, url: URL): Promise<Response> => {
     });
   }
   if (segments[0] === "catalogue" && segments.length === 1) {
+    if (pages !== undefined && !wantsText(p)) {
+      return pageResponse(await pages.catalogue(), req, api.decodesGzip);
+    }
     // The plain-text rendering lists the authors (as the MCP's list_authors
     // does); the JSON keeps the full nested catalogue.
     return respond(
@@ -409,15 +433,34 @@ const route = async (computer: Computer, url: URL): Promise<Response> => {
     rest = rest.slice(1);
   }
 
+  // JSON answers come straight from the pre-rendered pages, when there are any.
+  const fromPage = async (
+    pageRoute: PageRoute,
+    path: string[],
+  ): Promise<Response | undefined> => {
+    if (pages === undefined || wantsText(p)) return undefined;
+    const page = await pages.read(
+      pageRoute,
+      author,
+      work,
+      edition,
+      path,
+      textVersion(p),
+    );
+    return page === undefined
+      ? notFound()
+      : pageResponse(page, req, api.decodesGzip);
+  };
+
   if (rest.length === 0) {
-    return foundIn(
+    return await fromPage("edition", []) ?? foundIn(
       p,
       await computer.edition(author, work, edition, textVersion(p)),
       renderEdition,
     );
   }
   if (rest.length === 1 && rest[0] === "full") {
-    return foundIn(
+    return await fromPage("fullText", []) ?? foundIn(
       p,
       await computer.fullText(author, work, edition, textVersion(p)),
       renderFullText,
@@ -426,24 +469,53 @@ const route = async (computer: Computer, url: URL): Promise<Response> => {
   // A trailing /full on a section path returns its full text (recursively);
   // the bare-/full work case above has already been handled.
   if (rest[rest.length - 1] === "full") {
-    return foundIn(
+    const path = rest.slice(0, -1);
+    return await fromPage("sectionFullText", path) ?? foundIn(
       p,
       await computer.sectionFullText(
         author,
         work,
         edition,
-        rest.slice(0, -1),
+        path,
         textVersion(p),
       ),
       renderSectionFullText,
     );
   }
-  return foundIn(
+  return await fromPage("section", rest) ?? foundIn(
     p,
     await computer.section(author, work, edition, rest, textVersion(p)),
     renderSection,
   );
 };
+
+/**
+ * A stored page as the response: its gzipped bytes as they are, for a client
+ * that takes gzip (or a runtime that decodes for those that do not), else
+ * decoded here. A relabelled page is plain JSON already.
+ */
+const pageResponse = async (
+  page: Page,
+  req: Request,
+  decodesGzip = false,
+): Promise<Response> => {
+  if (!page.gzip) return new Response(bodyOf(page.bytes), { headers: HEADERS });
+  const headers = { ...HEADERS, vary: "accept-encoding" };
+  const accepts = /\bgzip\b/.test(req.headers.get("accept-encoding") ?? "");
+  if (!accepts && !decodesGzip) {
+    return new Response(bodyOf(await gunzip(page.bytes)), { headers });
+  }
+  // `encodeBody: "manual"` tells Workers the body is encoded already (other
+  // runtimes ignore it and send the bytes as they are).
+  return new Response(bodyOf(page.bytes), {
+    headers: { ...headers, "content-encoding": "gzip" },
+    encodeBody: "manual",
+  } as ResponseInit);
+};
+
+/** Bytes as a response body (the DOM typing wants an ArrayBuffer-backed view). */
+const bodyOf = (bytes: Uint8Array): Uint8Array<ArrayBuffer> =>
+  bytes as Uint8Array<ArrayBuffer>;
 
 /**
  * The request handler over an `Api`. `remoteAddr` is the connection's client
@@ -477,7 +549,7 @@ export const createHandler = (api: Api) => {
       return json({ error: "method not allowed" }, 405);
     }
     try {
-      return await route(api.computer, new URL(req.url));
+      return await route(api, req, new URL(req.url));
     } catch (error) {
       // A malformed parameter is the client's fault (400); a route this
       // deployment cannot serve is a known gap (503); anything else is ours.

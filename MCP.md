@@ -168,7 +168,9 @@ A handful of arguments recur, and mean the same thing everywhere. The
 [API guide](./API.md#words-this-guide-uses) explains them at length; in brief:
 
 - **`author`, `work`, `edition`** — slugs. An edition slug is a year (`1751`,
-  `1742a`). Omit `edition` and you get the work's canonical printing.
+  `1742a`). Omit `edition` and you get the work's canonical printing. A
+  co-authored work is reached by its joint host slug (`clarkes-collins`), which
+  the scoped tools also accept as an `author`.
 - **`path`** — a section path, as an array of slugs from the edition root
   (`["book-1", "part-3", "section-14"]`), exactly as `get_edition` lists them.
 - **`match`** — `exact`, `spelling`, or `form` (the default, most tolerant:

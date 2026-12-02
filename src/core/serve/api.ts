@@ -9,9 +9,13 @@
 import type { Block } from "@earlytexts/markit";
 import type {
   CatalogueArtefact,
+  CountGrouping,
+  CountKind,
   EditionEntry,
+  Manifest,
   ServeArtefacts,
   SkeletonSection,
+  UnitCitation,
   WorkEntry,
 } from "../artefacts.ts";
 import {
@@ -19,38 +23,41 @@ import {
   type AlignedSection,
   alignSections,
   collocations,
-  compareLines,
+  compareKeys,
   diffBlocks,
   diffToBlocks,
   extractText,
   findSectionByKey,
   highlight,
-  IN_SCOPE,
   type KeyMode,
   keyness,
   lineParts,
   type MatchLevel,
   matchRanges,
+  MAX_SIMILAR,
   occurrences,
   parseQuery,
-  REFERENCE,
+  recordKey,
   resolveBlock,
+  resolveTargetEdition,
   scopeEditions,
   search,
   type SearchOptions,
-  similar,
+  similarKey,
   type Sort,
-  surfaceIds,
-  TARGET,
+  targetDocs,
   tokenize,
+  wordList,
 } from "../text/mod.ts";
 import {
   type BlockStore,
-  type DtmStore,
   findEditionEntry,
+  type SimilarStore,
   type TokenStore,
   type TopicsStore,
 } from "./store.ts";
+import type { CountStore } from "./counts.ts";
+import type { KeynessRow } from "../text/keywords.ts";
 import { editionFilter, resolveEditions } from "../../scope.ts";
 import type {
   AlignedRow,
@@ -129,19 +136,19 @@ const sectionRef = (section: SkeletonSection): SectionRef => ({
   breadcrumb: section.breadcrumb,
 });
 
-/** Find a section in an edition's skeleton by its slug path. */
-const findSkeleton = (
+/** The sections enclosing `section` in its edition, outermost first. */
+const ancestorsOf = (
   sections: SkeletonSection[],
-  path: string[],
-): SkeletonSection | undefined => {
+  section: SkeletonSection,
+): SkeletonSection[] => {
+  const ancestors: SkeletonSection[] = [];
   let current = sections;
-  let found: SkeletonSection | undefined;
-  for (const slug of path) {
-    found = current.find((s) => s.slug === slug.toLowerCase());
-    if (found === undefined) return undefined;
-    current = found.children;
+  for (const slug of section.path.slice(0, -1)) {
+    const parent = current.find((s) => s.slug === slug)!;
+    ancestors.push(parent);
+    current = parent.children;
   }
-  return found;
+  return ancestors;
 };
 
 /** Depth-first flattening of a skeleton (for prev/next navigation). */
@@ -188,12 +195,7 @@ const sectionNav = (
   const index = flat.findIndex((s) =>
     s.path.join("/") === section.path.join("/")
   );
-  const ancestors = section.path.slice(0, -1)
-    .map((_slug, i) =>
-      findSkeleton(edition.sections, section.path.slice(0, i + 1))
-    )
-    .filter((s): s is SkeletonSection => s !== undefined)
-    .map(sectionRef);
+  const ancestors = ancestorsOf(edition.sections, section).map(sectionRef);
   return {
     ancestors,
     prev: flat[index - 1] === undefined
@@ -256,12 +258,9 @@ export const sectionResponse = async (
   authors: AuthorMeta[],
   work: WorkEntry,
   edition: EditionEntry,
-  path: string[],
+  section: SkeletonSection,
   version: Version = "edited",
-): Promise<SectionResponse | undefined> => {
-  const section = findSkeleton(edition.sections, path);
-  if (section === undefined) return undefined;
-
+): Promise<SectionResponse> => {
   const { ancestors, prev, next } = sectionNav(edition, section);
   return {
     authors,
@@ -290,12 +289,9 @@ export const sectionFullTextResponse = async (
   authors: AuthorMeta[],
   work: WorkEntry,
   edition: EditionEntry,
-  path: string[],
+  skeleton: SkeletonSection,
   version: Version = "edited",
-): Promise<SectionFullTextResponse | undefined> => {
-  const skeleton = findSkeleton(edition.sections, path);
-  if (skeleton === undefined) return undefined;
-
+): Promise<SectionFullTextResponse> => {
   const { ancestors, prev, next } = sectionNav(edition, skeleton);
   return {
     authors,
@@ -329,7 +325,7 @@ export const compareResponse = (
 };
 
 export const compareSectionResponse = async (
-  store: BlockStore,
+  store: Pick<BlockStore, "blocks">,
   authors: AuthorMeta[],
   work: WorkEntry,
   aSlug: string,
@@ -432,33 +428,19 @@ const inUniverse = (
 ): boolean =>
   filter === undefined ? canonical : filter === "all" || edition === filter;
 
-/**
- * Project an edition-indexed label array onto the unit-indexed scope array the
- * pure text routines (keyness, collocations) consume: each unit takes its
- * edition's label (0 for out of scope, or a route's TARGET/REFERENCE/IN_SCOPE).
- */
-const labelUnits = (
-  editionOf: ArrayLike<number>,
-  editionLabel: ArrayLike<number>,
-): Int8Array => {
-  const scope = new Int8Array(editionOf.length);
-  for (let unit = 0; unit < scope.length; unit++) {
-    scope[unit] = editionLabel[editionOf[unit]];
-  }
-  return scope;
-};
-
 const MAX_PER_PAGE = 100;
 
 /**
  * The citation fields shared by a search result and a concordance line: who
- * wrote the matched block and where it sits. Read from the edition manifest and
- * the unit tables by the hit's unit index.
+ * wrote the matched block and where it sits. Read from the edition manifest
+ * and the unit's citation strings (read by range for a page's units).
  */
-const citation = (artefacts: ServeArtefacts, unitIndex: number) => {
-  const { units, manifest } = artefacts;
-  const ref = manifest.editions[units.edition[unitIndex]];
-  const sectionPath = units.sectionPath[unitIndex];
+const citation = (
+  artefacts: ServeArtefacts,
+  unitIndex: number,
+  cite: UnitCitation,
+) => {
+  const ref = artefacts.manifest.editions[artefacts.units.edition[unitIndex]];
   return {
     authors: ref.authors,
     authorNames: ref.authorNames,
@@ -466,9 +448,9 @@ const citation = (artefacts: ServeArtefacts, unitIndex: number) => {
     work: ref.work,
     workBreadcrumb: ref.workBreadcrumb,
     edition: ref.edition,
-    sectionPath: sectionPath === "" ? [] : sectionPath.split("/"),
-    sectionTitle: units.sectionTitle[unitIndex],
-    blockId: units.blockId[unitIndex],
+    sectionPath: cite.sectionPath === "" ? [] : cite.sectionPath.split("/"),
+    sectionTitle: cite.sectionTitle,
+    blockId: cite.blockId,
   };
 };
 
@@ -509,7 +491,7 @@ export const frequencyResponse = async (
 
   // Each phrase match contributes phraseLength positions; dividing recovers
   // the occurrence count without re-running phrase matching.
-  const phraseLength = Math.max(1, parseQuery(artefacts, q).length);
+  const phraseLength = Math.max(1, (await parseQuery(artefacts, q)).length);
   const { units, manifest, editionUnits } = artefacts;
 
   // Total token count per edition index (summed once, reused across groups).
@@ -647,7 +629,8 @@ const per1000 = (count: number, tokens: number): number =>
  * result is empty (as an empty query is for the search family).
  */
 export const keywordsResponse = async (
-  artefacts: ServeArtefacts,
+  manifest: Manifest,
+  counts: CountStore,
   params: KeywordsParams,
 ): Promise<KeywordsResponse> => {
   const mode = parseMode(params.by);
@@ -655,66 +638,73 @@ export const keywordsResponse = async (
   const minCount = clamp(params.min, DEFAULT_MIN_COUNT);
   const limit = clamp(params.limit, DEFAULT_KEYWORDS, MAX_KEYWORDS);
   const editionScope = editionFilter(params);
-  const empty: KeywordsResponse = {
+  const respond = (
+    targetTokens: number,
+    referenceTokens: number,
+    rows: KeynessRow[],
+  ): KeywordsResponse => ({
     by: mode,
     version,
     author: params.author ?? null,
     work: params.work ?? null,
     editions: resolveEditions(params),
     edition: params.edition ?? null,
-    targetTokens: 0,
-    referenceTokens: 0,
-    total: 0,
-    results: [],
-  };
+    targetTokens,
+    referenceTokens,
+    total: rows.length,
+    results: rows.map((row) => ({
+      term: row.term,
+      target: row.target,
+      reference: row.reference,
+      targetRelative: per1000(row.target, targetTokens),
+      referenceRelative: per1000(row.reference, referenceTokens),
+      logLikelihood: row.logLikelihood,
+      logRatio: row.logRatio,
+    })),
+  });
   // No target, no keywords (a target is an author, optionally narrowed to a work).
-  if (params.author === undefined) return empty;
+  if (params.author === undefined) return respond(0, 0, []);
 
-  const { manifest, units } = artefacts;
-  // Classify each edition once (target / reference / out), then label its
-  // units. The target resolves by the shared scope rule (scopeEditions), so
-  // naming a collection targets the editions borrowed into it too; the
-  // reference is the rest of the edition universe.
+  // The target resolves by the shared scope rule (scopeEditions), so naming a
+  // collection targets the editions borrowed into it too; the reference is the
+  // rest of the edition universe.
   const target = scopeEditions(manifest.editions, {
     author: params.author,
     work: params.work,
     edition: editionScope,
   });
-  const editionClass = manifest.editions.map((ref, i) =>
-    target[i] === 1
-      ? TARGET
-      : inUniverse(editionScope, ref.canonical, ref.edition)
-      ? REFERENCE
+  const reference = manifest.editions.map((ref, i) =>
+    target[i] !== 1 && inUniverse(editionScope, ref.canonical, ref.edition)
+      ? 1
       : 0
   );
-  const scope = labelUnits(units.edition, editionClass);
+  const [targetTokens, referenceTokens] = await Promise.all([
+    counts.tokens(target),
+    counts.tokens(reference),
+  ]);
+  // No comparison is possible without text on both sides.
+  if (targetTokens === 0 || referenceTokens === 0) {
+    return respond(targetTokens, referenceTokens, []);
+  }
 
-  const result = await keyness(artefacts, scope, {
-    mode,
-    version,
-    minCount,
-    limit,
-  });
-  return {
-    by: mode,
-    version,
-    author: params.author, // narrowed to a string by the guard above
-    work: params.work ?? null,
-    editions: resolveEditions(params),
-    edition: params.edition ?? null,
-    targetTokens: result.targetTokens,
-    referenceTokens: result.referenceTokens,
-    total: result.rows.length,
-    results: result.rows.map((row) => ({
-      term: row.term,
-      target: row.target,
-      reference: row.reference,
-      targetRelative: per1000(row.target, result.targetTokens),
-      referenceRelative: per1000(row.reference, result.referenceTokens),
-      logLikelihood: row.logLikelihood,
-      logRatio: row.logRatio,
-    })),
-  };
+  // `form` counts as the lemma (keywords.ts); the original text's counts come
+  // from the overlay where an edition has editorial markup.
+  const grouping: CountGrouping = mode === "exact" ? "exact" : "lemma";
+  const kind: CountKind = `${
+    version === "original" ? "original" : "edited"
+  }-${grouping}`;
+  const [targetCounts, referenceCounts, labels] = await Promise.all([
+    counts.sum(kind, target),
+    counts.sum(kind, reference),
+    counts.labels(grouping),
+  ]);
+  const rows = keyness(labels, {
+    target: targetCounts,
+    reference: referenceCounts,
+    targetTokens,
+    referenceTokens,
+  }, { minCount, limit });
+  return respond(targetTokens, referenceTokens, rows);
 };
 
 /* ---------------------------- collocations --------------------------- */
@@ -737,6 +727,7 @@ const MAX_WINDOW = 25;
 export const collocationsResponse = async (
   tokens: TokenStore,
   artefacts: ServeArtefacts,
+  counts: CountStore,
   params: CollocationsParams,
 ): Promise<CollocationsResponse> => {
   const q = params.q.trim();
@@ -763,54 +754,48 @@ export const collocationsResponse = async (
   };
   if (q === "") return empty;
 
-  // The node word's surfaces, united across the query's words at the match level.
-  const nodeSurfaces = new Set<number>();
-  for (const word of parseQuery(artefacts, q)) {
-    for (const id of surfaceIds(artefacts, word.surface, match)) {
-      nodeSurfaces.add(id);
-    }
-  }
+  // The node word's surfaces and lists, united across the query's words at
+  // the match level.
+  const lists = await Promise.all(
+    (await parseQuery(artefacts, q)).map((word) =>
+      wordList(artefacts.index, word.surface, match)
+    ),
+  );
+  const nodeSurfaces = new Set(lists.flatMap((list) => list.members));
   if (nodeSurfaces.size === 0) return empty;
 
   const { manifest, units } = artefacts;
-  // Classify each edition once (in scope / out), then label its units. The
-  // scope resolves by the same rule as search/keywords (scopeEditions):
+  // The scope resolves by the same rule as search/keywords (scopeEditions):
   // canonical editions by default, or the named edition slug ("all" for every
   // printing), with a work filter reaching its borrowed editions.
-  const editionMask = scopeEditions(manifest.editions, {
+  const inScope = scopeEditions(manifest.editions, {
     author: params.author,
     work: params.work,
     edition: editionScope,
   });
-  const editionLabel = manifest.editions.map((_, i) =>
-    editionMask[i] === 1 ? IN_SCOPE : 0
-  );
-  const scope = labelUnits(units.edition, editionLabel);
 
   // The in-scope units that contain the node word — the only ones whose token
   // streams must be read (windows never reach beyond a unit).
   const nodeUnitIndices = new Set<number>();
-  for (
-    const { pairs } of await artefacts.postings.surfaces([...nodeSurfaces])
-  ) {
+  for (const { level, ref } of lists.filter((list) => list.ref)) {
+    const pairs = await artefacts.index.list(level, ref!, "edited");
     for (let i = 0; i < pairs.length; i += 2) {
       const unit = pairs[i];
-      if (scope[unit] === IN_SCOPE) nodeUnitIndices.add(unit);
+      if (inScope[units.edition[unit]] === 1) nodeUnitIndices.add(unit);
     }
   }
-  const nodeUnits = new Map<number, Uint32Array>();
-  await Promise.all(
-    [...nodeUnitIndices].map(async (unit) => {
-      nodeUnits.set(unit, await tokens.unitSurfaces(unit));
-    }),
+  const scopeCounts = {
+    scopeTokens: await counts.tokens(inScope),
+    surfaceTotals: () => counts.sum("edited-exact", inScope),
+  };
+  const result = await collocations(
+    await counts.groups(mode === "exact" ? "exact" : "lemma"),
+    scopeCounts,
+    nodeSurfaces,
+    (visit) =>
+      tokens.each([...nodeUnitIndices], (_unit, surfaces) => visit(surfaces)),
+    { window, minCount, limit },
   );
-
-  const result = await collocations(artefacts, scope, nodeSurfaces, nodeUnits, {
-    mode,
-    window,
-    minCount,
-    limit,
-  });
   return {
     q,
     by: mode,
@@ -838,7 +823,6 @@ export const collocationsResponse = async (
 
 /* ------------------------------ similar ------------------------------ */
 
-const MAX_SIMILAR = 200;
 const DEFAULT_SIMILAR = 20;
 
 const parseLevel = (
@@ -847,62 +831,18 @@ const parseLevel = (
 ): SimilarLevel => level ?? (hasPath ? "section" : "edition");
 
 /**
- * Resolve a similarity/topic target's edition: the named printing, or the work's
- * canonical edition when omitted (the work level always takes the canonical
- * printing). Returns the edition's manifest index and its year slug, or undefined
- * when the author/work/edition is absent. Shared by `similar` and `topicMix`.
- */
-const resolveTargetEdition = (
-  manifest: ServeArtefacts["manifest"],
-  author: string,
-  work: string,
-  level: SimilarLevel,
-  edition?: string,
-): { index: number; slug: string } | undefined => {
-  const want = level === "work" ? undefined : edition;
-  const index = manifest.editions.findIndex((ref) =>
-    ref.authors.includes(author) && ref.work === work &&
-    (want === undefined ? ref.canonical : ref.edition === want)
-  );
-  return index === -1
-    ? undefined
-    : { index, slug: manifest.editions[index].edition };
-};
-
-/**
- * The document rows making up a target: the one matching section at the section
- * level, or every section of the target edition at the edition/work level (the
- * caller aggregates them). Works over either the DTM's or the topic model's docs.
- */
-const targetDocs = (
-  docs: ArrayLike<{ edition: number; sectionPath: string }>,
-  edition: number,
-  level: SimilarLevel,
-  sectionKey: string,
-): number[] => {
-  const rows: number[] = [];
-  for (let d = 0; d < docs.length; d++) {
-    if (docs[d].edition !== edition) continue;
-    if (level === "section" && docs[d].sectionPath !== sectionKey) continue;
-    rows.push(d);
-  }
-  return rows;
-};
-
-/**
  * Similarity: the corpus items most lexically like a target, by cosine over the
- * TF-IDF document vectors (the DTM artefact, read lazily here). The target is an
- * author/work, narrowed to an edition (canonical by default) and — at the section
- * level — a section path; coarser levels sum their constituent document rows. The
- * result universe is the canonical editions (one printing per work, as the other
- * routes default), with the target's own work excluded, so the answer is "what
- * ELSE in the corpus reads like this". Pure scoring lives in `similar`; here we
- * resolve the target's rows, partition the universe into candidate items, and
- * label the ranked rows.
+ * TF-IDF document vectors. The target is an author/work, narrowed to an edition
+ * (canonical by default) and — at the section level — a section path; coarser
+ * levels sum their constituent document rows. The result universe is the
+ * canonical editions (one printing per work, as the other routes default), with
+ * the target's own work excluded, so the answer is "what ELSE in the corpus
+ * reads like this". The build ranks every target in advance (buildSimilarity);
+ * here we resolve the target, read the head of its ranking, and label the rows.
  */
 export const similarResponse = async (
-  dtmStore: DtmStore,
-  artefacts: ServeArtefacts,
+  similarStore: SimilarStore,
+  manifest: Manifest,
   params: SimilarParams,
 ): Promise<SimilarResponse> => {
   const requestPath = params.path ?? [];
@@ -926,12 +866,10 @@ export const similarResponse = async (
   };
   if (params.author === undefined || params.work === undefined) return notFound;
 
-  const { manifest, units } = artefacts;
-  // Resolve the target edition (the named one, or the canonical default), then
-  // its document rows; the work level takes the canonical printing as the result
-  // universe does.
+  // Resolve the target edition (the named one, or the canonical default); the
+  // work level takes the canonical printing as the result universe does.
   const target = resolveTargetEdition(
-    manifest,
+    manifest.editions,
     params.author,
     params.work,
     level,
@@ -939,71 +877,29 @@ export const similarResponse = async (
   );
   if (target === undefined) return notFound;
 
-  const dtm = await dtmStore.matrix();
-  const docs = targetDocs(dtm.docs, target.index, level, sectionPath.join("/"));
-  // Found only if the target carries indexed text (a non-empty vector).
-  const found = docs.some((d) => dtm.rowPtr[d] < dtm.rowPtr[d + 1]);
-  if (!found) return notFound;
+  // No stored ranking means the target carries no indexed text.
+  const ranked = await similarStore.ranked(
+    similarKey(level, target.index, sectionPath.join("/")),
+    limit,
+  );
+  if (ranked === undefined) return notFound;
 
-  // Section titles, for labelling section-level results.
-  const titleOf = new Map<string, string>();
-  if (level === "section") {
-    for (let u = 0; u < units.edition.length; u++) {
-      const key = `${units.edition[u]}\t${units.sectionPath[u]}`;
-      if (!titleOf.has(key)) titleOf.set(key, units.sectionTitle[u]);
-    }
-  }
-
-  // Candidate items: documents of the canonical editions (the result universe),
-  // minus the target work, grouped at the chosen level. `labels` runs parallel
-  // to `groupDocs`; the pure scorer returns group indices into both.
-  const groupDocs: number[][] = [];
-  const labels: SimilarItem[] = [];
-  const groupOf = new Map<string, number>();
-  for (let d = 0; d < dtm.docs.length; d++) {
-    const ref = manifest.editions[dtm.docs[d].edition];
-    if (!ref.canonical) continue;
-    if (ref.authors.includes(params.author) && ref.work === params.work) {
-      continue;
-    }
-    const key = level === "work"
-      ? `${ref.hostSlug}/${ref.work}`
-      : level === "edition"
-      ? `${dtm.docs[d].edition}`
-      : `${d}`;
-    let g = groupOf.get(key);
-    if (g === undefined) {
-      g = groupDocs.length;
-      groupOf.set(key, g);
-      groupDocs.push([]);
-      const docPath = dtm.docs[d].sectionPath;
-      labels.push({
-        authors: ref.authors,
-        authorNames: ref.authorNames,
-        hostSlug: ref.hostSlug,
-        work: ref.work,
-        workBreadcrumb: ref.workBreadcrumb,
-        edition: level === "work" ? null : ref.edition,
-        sectionPath: level === "section"
-          ? (docPath === "" ? [] : docPath.split("/"))
-          : [],
-        // Every section has a unit, and titleOf is keyed off those units, so a
-        // section-level doc always has a title (the builder falls back to the
-        // section id when none is given).
-        sectionTitle: level === "section"
-          ? titleOf.get(`${dtm.docs[d].edition}\t${docPath}`)!
-          : null,
-        score: 0,
-      });
-    }
-    groupDocs[g].push(d);
-  }
-
-  const ranked = similar(dtm, docs, groupDocs, { limit });
-  const results = ranked.map((row) => ({
-    ...labels[row.group],
-    score: row.score,
-  }));
+  const results = ranked.map(({ doc, score }): SimilarItem => {
+    const ref = manifest.editions[doc.edition];
+    return {
+      authors: ref.authors,
+      authorNames: ref.authorNames,
+      hostSlug: ref.hostSlug,
+      work: ref.work,
+      workBreadcrumb: ref.workBreadcrumb,
+      edition: level === "work" ? null : ref.edition,
+      sectionPath: level === "section" && doc.sectionPath !== ""
+        ? doc.sectionPath.split("/")
+        : [],
+      sectionTitle: level === "section" ? doc.title : null,
+      score,
+    };
+  });
   return {
     level,
     author: params.author,
@@ -1050,11 +946,10 @@ const wireTerms = (
  */
 export const topicsResponse = async (
   topicsStore: TopicsStore,
-  artefacts: ServeArtefacts,
+  manifest: Manifest,
   params: TopicsParams,
 ): Promise<TopicsResponse> => {
   const model = await topicsStore.model();
-  const { manifest } = artefacts;
   const nTerms = clamp(params.terms, DEFAULT_TOPIC_TERMS, MAX_TOPIC_TERMS);
   const nWorks = clamp(
     params.works,
@@ -1125,7 +1020,7 @@ export const topicsResponse = async (
  */
 export const topicMixResponse = async (
   topicsStore: TopicsStore,
-  artefacts: ServeArtefacts,
+  manifest: Manifest,
   params: TopicMixParams,
 ): Promise<TopicMixResponse> => {
   const requestPath = params.path ?? [];
@@ -1146,9 +1041,8 @@ export const topicMixResponse = async (
   };
   if (params.author === undefined || params.work === undefined) return notFound;
 
-  const { manifest } = artefacts;
   const target = resolveTargetEdition(
-    manifest,
+    manifest.editions,
     params.author,
     params.work,
     level,
@@ -1222,6 +1116,7 @@ export const searchResponse = async (
     version,
   );
   const { items: pageHits, pages } = paginate(hits, page, perPage);
+  const cites = await artefacts.citations(pageHits.map((hit) => hit.unitIndex));
   return {
     q,
     match: options.match,
@@ -1231,13 +1126,13 @@ export const searchResponse = async (
     total: hits.length,
     page,
     pages,
-    results: await Promise.all(pageHits.map(async (hit) => {
+    results: await Promise.all(pageHits.map(async (hit, i) => {
       // Positions index into the version's tokenization; markit's highlight
       // resolves the block to that version and injects the marks in one walk.
       const block: Block = await store.unitBlock(hit.unitIndex);
       const ranges = matchRanges(block, hit.positions, version);
       return {
-        ...citation(artefacts, hit.unitIndex),
+        ...citation(artefacts, hit.unitIndex, cites[i]),
         score: hit.score,
         block: highlight(block, ranges, version),
       };
@@ -1255,12 +1150,13 @@ const DEFAULT_CONCORDANCE_WINDOW = 6;
  * Keyword-in-context lines for a phrase: one line per occurrence (not per
  * block), each with a trimmed window of context on either side. Reuses search's
  * matching, edition scoping, and version handling, then expands every hit's
- * matched positions into occurrences. Sorting by the words nearest the keyword
- * needs the whole occurrence list, so all matched blocks are read before the
- * page is sliced (the block store's cache absorbs the repeated reads).
+ * matched positions into occurrences. Either order is known without the text
+ * (position from the postings, a context sort from the token stream), so only
+ * the page's blocks are read.
  */
 export const concordanceResponse = async (
   store: BlockStore,
+  tokens: TokenStore,
   artefacts: ServeArtefacts,
   params: ConcordanceParams,
 ): Promise<ConcordanceResponse> => {
@@ -1275,7 +1171,7 @@ export const concordanceResponse = async (
   const window = clamp(params.window, DEFAULT_CONCORDANCE_WINDOW, MAX_WINDOW);
   const page = clamp(params.page, 1);
   const perPage = clamp(params.perPage, 20, MAX_PER_PAGE);
-  const phraseLen = Math.max(1, parseQuery(artefacts, q).length);
+  const phraseLen = Math.max(1, (await parseQuery(artefacts, q)).length);
   const hits = q === "" ? [] : await search(
     artefacts,
     q,
@@ -1295,33 +1191,28 @@ export const concordanceResponse = async (
       start,
     }))
   );
-  // Position order needs no text, so only the page's blocks are read (a common
-  // word has tens of thousands of hits). Ordering by the context words needs
-  // every line's text first, so those sorts read every matched block.
-  const { items: pageBuilt, pages } = sort === "position"
-    ? await paginateThenRead(
-      all,
+  // Either order is known without the text, so only the page's blocks are
+  // read (a common word has tens of thousands of hits): position order from
+  // the postings, the context orders from the token stream.
+  const { items: wanted, pages } = sort === "position"
+    ? paginate(
+      all.sort((a, b) => a.unitIndex - b.unitIndex || a.start - b.start),
       page,
       perPage,
-      (units) =>
-        concordanceLines(store, artefacts, units, version, phraseLen, window),
     )
-    : paginate(
-      (await concordanceLines(
-        store,
-        artefacts,
-        all,
-        version,
-        phraseLen,
-        window,
-      )).sort(compareLines(sort)),
-      page,
-      perPage,
+    : await contextPage(
+      all,
+      { side: sort, phraseLen, window, page, perPage },
+      (units, visit) => tokens.each(units, visit, version),
     );
-  const lines = pageBuilt.map(
-    ({ unitIndex: _u, start: _s, leftWords: _l, rightWords: _r, ...line }) =>
-      line,
-  );
+  const lines = (await concordanceLines(
+    store,
+    artefacts,
+    wanted,
+    version,
+    phraseLen,
+    window,
+  )).map(({ unitIndex: _u, start: _s, ...line }) => line);
   return {
     q,
     window,
@@ -1336,28 +1227,81 @@ export const concordanceResponse = async (
   };
 };
 
-/** A concordance line carrying its sort keys and corpus position, which are
- * stripped off after ordering and paginating. */
-type BuiltLine = ConcordanceLine & {
-  unitIndex: number;
-  start: number;
-  leftWords: string[];
-  rightWords: string[];
+/** A concordance line carrying its corpus position, stripped off after. */
+type BuiltLine = ConcordanceLine & { unitIndex: number; start: number };
+
+/** One occurrence of the phrase: its unit and first token. */
+type Occurrence = { unitIndex: number; start: number };
+
+/** Sort keys hold this many context words at first (see `contextPage`). */
+const SHALLOW_KEY = 3;
+
+/**
+ * One page of occurrences ordered by their context words on one side (nearest
+ * first, up to `window`), then by corpus position. Every occurrence is keyed
+ * on its first few context words, read from the token stream, and sorted on
+ * that; then only the runs of equal shallow keys the page falls in are keyed
+ * in full and put in final order. So the order is exact while memory holds a
+ * few ids per occurrence, and no block is read.
+ */
+const contextPage = async (
+  all: Occurrence[],
+  order: {
+    side: "left" | "right";
+    phraseLen: number;
+    window: number;
+    page: number;
+    perPage: number;
+  },
+  streams: UnitStreams,
+): Promise<{ items: Occurrence[]; pages: number }> => {
+  const { page, perPage, window } = order;
+  const pages = Math.max(1, Math.ceil(all.length / perPage));
+  const keyed = async (occurrences: Occurrence[], depth: number) => {
+    const keys = new Int32Array(occurrences.length * depth);
+    const byUnit = new Map<number, number[]>();
+    occurrences.forEach((o, slot) => {
+      const slots = byUnit.get(o.unitIndex);
+      if (slots === undefined) byUnit.set(o.unitIndex, [slot]);
+      else slots.push(slot);
+    });
+    await streams([...byUnit.keys()], (unit, surfaces) => {
+      for (const slot of byUnit.get(unit)!) {
+        recordKey(keys, slot, depth, surfaces, {
+          ...order,
+          start: occurrences[slot].start,
+        }, window);
+      }
+    });
+    return compareKeys(keys, depth);
+  };
+
+  const shallow = await keyed(all, Math.min(window, SHALLOW_KEY));
+  const ranked = all.map((_, i) => i).sort(shallow);
+  const from = (page - 1) * perPage;
+  const to = Math.min(page * perPage, all.length);
+  if (from >= to) return { items: [], pages };
+  // Widen the page to the runs of equal shallow keys at its edges: their
+  // order needs the full keys.
+  let lo = from;
+  while (lo > 0 && shallow(ranked[lo - 1], ranked[from]) === 0) lo--;
+  let hi = to;
+  while (hi < all.length && shallow(ranked[hi], ranked[to - 1]) === 0) hi++;
+  const run = ranked.slice(lo, hi).map((i) => all[i]);
+  const full = await keyed(run, window);
+  const final = run.map((_, i) => i).sort((a, b) =>
+    full(a, b) ||
+    run[a].unitIndex - run[b].unitIndex ||
+    run[a].start - run[b].start
+  );
+  return { items: final.slice(from - lo, to - lo).map((i) => run[i]), pages };
 };
 
-/** Paginate occurrences in position order, then build only the page's lines. */
-const paginateThenRead = async (
-  all: { unitIndex: number; start: number }[],
-  page: number,
-  perPage: number,
-  build: (
-    wanted: { unitIndex: number; start: number }[],
-  ) => Promise<BuiltLine[]>,
-): Promise<{ items: BuiltLine[]; pages: number }> => {
-  all.sort((a, b) => a.unitIndex - b.unitIndex || a.start - b.start);
-  const { items, pages } = paginate(all, page, perPage);
-  return { items: await build(items), pages };
-};
+/** Hands each of a set of units' token streams to a visitor. */
+type UnitStreams = (
+  units: number[],
+  visit: (unit: number, surfaces: ArrayLike<number>) => void,
+) => Promise<void>;
 
 /**
  * Build the concordance line for each occurrence, reading each unit's block
@@ -1373,10 +1317,11 @@ const concordanceLines = async (
   window: number,
 ): Promise<BuiltLine[]> => {
   const built: BuiltLine[] = [];
+  const cites = await artefacts.citations(wanted.map((w) => w.unitIndex));
   let unit:
     | { index: number; text: string; tokens: ReturnType<typeof tokenize> }
     | undefined;
-  for (const { unitIndex, start } of wanted) {
+  for (const [i, { unitIndex, start }] of wanted.entries()) {
     if (unit?.index !== unitIndex) {
       const block = await store.unitBlock(unitIndex);
       // One tokenizer end to end: markit's tokens index the same extracted
@@ -1389,7 +1334,7 @@ const concordanceLines = async (
     }
     const parts = lineParts(unit.text, unit.tokens, start, phraseLen, window);
     built.push({
-      ...citation(artefacts, unitIndex),
+      ...citation(artefacts, unitIndex, cites[i]),
       left: parts.left,
       keyword: parts.keyword,
       right: parts.right,
@@ -1397,8 +1342,6 @@ const concordanceLines = async (
       rightTruncated: parts.rightTruncated,
       unitIndex,
       start,
-      leftWords: parts.leftWords,
-      rightWords: parts.rightWords,
     });
   }
   return built;

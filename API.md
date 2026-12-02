@@ -53,8 +53,10 @@ A few terms recur across every route:
   `all` (every printing). Separately, `edition` (a year slug) pins to **one
   specific printing**, and is only meaningful together with a `work` — a bare
   year would name different, unrelated printings across different works, so it
-  is refused without one. `author` and `work` narrow the scope further. (A year
-  is only a stable name _within_ a work, which is why a specific edition needs
+  is refused without one. `author` and `work` narrow the scope further; `author`
+  takes an author's slug or a co-authored work's joint host slug (the one in its
+  URL, e.g. `clarkes-collins`), as do `/similar` and `/topics/mix`. (A year is
+  only a stable name _within_ a work, which is why a specific edition needs
   one.) A `work` scopes by **containment**: a collection's scope includes the
   works borrowed into its text, so scoping to a composite edition searches
   everything printed in it — matches in borrowed text still cite their own work

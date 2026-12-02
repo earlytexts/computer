@@ -77,8 +77,9 @@ logic of their own.
   routes.
 - [src/worker.ts](src/worker.ts) — HTTP on Cloudflare Workers: `serveComputer`
   over the R2 binding (the deploy's `BUILD_ID` prefix, fronted by the Cache
-  API), the same `createHandler`, whole GET responses cached per build, and the
-  rate-limiting binding in place of the in-process bucket.
+  API), the same `createHandler`, whole GET responses cached per build, every
+  response naming its build in `x-build-id` (the sites key their page caches on
+  it), and the rate-limiting binding in place of the in-process bucket.
 - [src/stdio.ts](src/stdio.ts) — the same corpus tools over MCP on stdio.
 - [src/config.ts](src/config.ts) — environment → settings (corpus/artefacts
   dirs, port, rate limit), and the Worker's bindings → its settings; the core
@@ -155,22 +156,32 @@ core.
   (rebuild if stale, then report the manifest).
 - **`artefacts.ts`** — the artefact-format authority: the types, version
   constants, freshness check, `serializeArtefacts`, and the parsers the serve
-  side reads each table with (including the byte layout of the postings files,
-  `postingsRanges`). It does no I/O of its own and imports neither side.
+  side reads each table with (including the binary unit columns, `parseUnits`).
+  It does no I/O of its own and imports neither side.
 - **`build/`** — corpus → in-memory artefacts. `catalogue.ts` (scan the corpus
   through an injected `CorpusFs`, compile Markit, resolve `children` references
   and cascade metadata — how composite works like ETSS/FD/HE share text) and
-  `builder.ts` (fold the corpus into the tables).
-- **`serve/`** — artefacts → API responses. `tables.ts` (the tables, each read
-  on first use and kept: the catalogue for the catalogue route, the manifest and
-  units for the reading routes, plus the vocabulary and the postings for search
-  and the statistics; the primary postings are read by byte range per surface,
-  never whole except for the corpus-wide tallies, which a deployment can turn
-  off), `store.ts` (lazy block, token-stream, DTM, and topic-model reads — the
-  block-store and token-store LRUs and byte-range reads and the cached
-  document-term matrix and topic model, over `Blobs` — and catalogue lookups),
-  `api.ts` (pure response builders), and `localComputer.ts` (the in-process
-  `Computer`, awaiting only the tables each method needs).
+  `builder.ts` (fold the corpus into the tables), `counts.ts` (the count
+  tables), `queryIndex.ts` (the dictionary and merged postings), and `pages.ts`
+  (render every reading response from the serialized tables, through `serve/`'s
+  own builders).
+- **`pages.ts`** — the pre-rendered page format: the route index, the
+  per-edition packs, page keys, and the version relabelling both sides share.
+- **`queryIndex.ts`** — the query index format: the dictionary's shards and
+  entries, the postings files and their flag bits.
+- **`serve/`** — artefacts → API responses. `pages.ts` (the pre-rendered reading
+  pages: the route index, a small LRU of pack indexes, one byte range per page;
+  and each work's compare entry, its blocks read by range), `tables.ts` (the
+  tables, each read on first use and kept: the manifest and the unit columns for
+  the block and token stores, plus the overlay and the citation and dictionary
+  readers for search and the statistics), `queryIndex.ts` (the dictionary a
+  shard at a time, under a small LRU, and the postings lists by range),
+  `counts.ts` (the count tables, summed by range), `memo.ts` (the `once` and
+  `lru` loaders), `store.ts` (lazy block, token-stream, similarity, and
+  topic-model reads — the block-store LRU, the token stream's bounded range
+  reads, and the cached document-term matrix and topic model, over `Blobs` — and
+  catalogue lookups), `api.ts` (pure response builders), and `localComputer.ts`
+  (the in-process `Computer`, awaiting only the tables each method needs).
 
 ## The text engine
 
@@ -181,10 +192,10 @@ API; the leaves are internal). `build/` and `serve/` import only `text/mod.ts`.
   traversal.
 - `tokenize.ts` — the tokenizer plus the spelling/form/lemma type layers;
   `readings.ts` resolves an occurrence to its dictionary reading.
-- `search.ts` — query parsing, vocabulary expansion, postings intersection with
-  phrase positions.
-- `keywords.ts` — keyness: log-likelihood and log-ratio over a target/reference
-  partition.
+- `search.ts` — query parsing, folding each word to its key through the
+  dictionary, and phrase matching over sorted postings lists.
+- `keywords.ts` — keyness: log-likelihood and log-ratio over a target's and a
+  reference's summed counts.
 - `collocations.ts` — positional co-occurrence around a node word, scored by
   G²/PMI/t-score.
 - `similar.ts` — cosine similarity over the TF-IDF document vectors.
@@ -225,46 +236,81 @@ imports neither `io.ts` nor anything else that needs Deno or node compat.
 - `catalogue.json` — the Author → Work → Edition metadata tree, and per edition
   a section skeleton (the composed section tree, including borrowed children,
   with titles/breadcrumbs/imported flags) whose nodes carry the unit indices of
-  their blocks rather than the blocks themselves. This serves the text and
-  compare routes; block content is read from `blocks.jsonl` on demand.
-- `vocab.json` — the type table: every distinct case-folded printed spelling
-  (surface form) with document/collection frequencies, plus its dictionary
-  **readings** (from the corpus register, or a lone identity reading when
-  unregistered). A reading is a sequence of words (more than one for a
-  contraction, `'tis` → "it is"), each a modern SPELLING and a citation LEMMA;
-  the spelling/form search levels and every lemma-keyed statistic derive from
-  these.
-- `units.json` — one row per block, columnar: location (edition/section/block),
-  token count, and offsets into the per-edition files.
-- `postings.bin` — the inverted index over the edited reading text: per surface
-  form, (unit, position) pairs as little-endian Uint32 (the position's high bit
-  flags a capitalised occurrence, for case-sensitive search), followed by a
-  per-posting reading column — the index (into the surface's readings, or the
-  EXEMPT sentinel for a name/citation token) that occurrence resolved to in
-  context, so search can narrow to the resolved reading and statistics count
-  each occurrence under it.
-- `postings-original.bin` + `overlay.json` — an overlay index over the original
-  (pre-correction) text, covering only the units that carry editorial markup, so
-  an `original` search reads those units from the overlay instead of the
-  primary.
-- `dtm.bin` + `dtm.json` — the document-term matrix: one sparse row per
-  (edition, section) document of TF-IDF weights over lemma columns, stored CSR
-  (row pointers, column ids, L2-normalised Float32 values) with the row/column
-  labels and non-zero count in the JSON sidecar. The substrate for the vector
-  routes — the `/similar` route and the topic model both read it; like
-  `tokens.bin` it is read lazily by those routes, not loaded into memory at
-  boot.
-- `topics.bin` + `topics.json` — the topic model (NMF over the DTM): the
-  document-topic mix as a dense Float32 matrix (one row per DTM document, each
-  summing to 1), with the topic count, the document row labels, and each topic's
-  top terms in the JSON sidecar. Trained at build time and read lazily by the
-  `/topics` and `/topics/mix` routes.
-- `editions/<author>/<work>/<edition>/blocks.jsonl` + `text.txt` + `tokens.bin`
-  — each compiled block as a JSON line (search hits are read back by byte
-  range), the extracted plain text of every block, and the token stream as
-  (surface id, char offset) pairs. The collocations route reads `tokens.bin`
-  lazily (the node word's units only, cached per edition); `text.txt` is for
-  rebuilding the index and future corpus analysis.
+  their blocks rather than the blocks themselves. The page build renders the
+  text routes and the compare entries from it; no route reads it.
+- `units.bin` + `units-cite.jsonl` — one row per block, as binary columns read
+  whole with no parse (edition, token count, title flag, the byte range of its
+  line in its edition's `blocks.jsonl`, where its citation sits), and the
+  citation strings (section path and title, block id) as JSON lines, read by
+  range for just the hits a page shows.
+- `dictionary.json` + `dictionary.bin` + `postings-{exact,spelling,lemma}.bin` +
+  `postings-original.bin` — the query index (see
+  [src/core/queryIndex.ts](src/core/queryIndex.ts)). The dictionary, in 512 hash
+  shards, holds every printed surface (its id, and the spelling and lemma of its
+  default reading's first word and of the whole reading), every spelling key and
+  every lemma key (one string can be all three), with each one's list ranges
+  and, for a key, the surfaces it merges. A surface's readings come from the
+  corpus register, or a lone identity reading when unregistered; a reading is a
+  sequence of words (more than one for a contraction, `'tis` → "it is"), each a
+  modern SPELLING and a citation LEMMA. The lists are (unit, position) Uint32
+  pairs sorted by unit then position: per surface over the edited text, and
+  merged per spelling key and per lemma key over every surface in that bucket.
+  The position word's top bit flags a capitalised occurrence (for case-sensitive
+  search) and, in a merged list, the next bit flags an occurrence whose resolved
+  reading is the key (for the narrow net). The original file holds the same
+  lists over the original text of the units with editorial markup
+  (`overlay.json` names them), which an `original` search reads in place of the
+  primary. A query word is one or two dictionary lookups and one list read; no
+  vocabulary is loaded.
+- `similar.bin` + `similar.json` — every `/similar` answer, ranked in advance.
+  The build forms the document-term matrix (one sparse row per (edition,
+  section) document of L2-normalised TF-IDF weights over lemmas; kept in memory,
+  not written) and, for every target (each section, each edition, each work, per
+  author), stores its top 200 neighbours as (document, score × 10,000) Uint32
+  pairs. The JSON sidecar labels the documents and maps each target to its rows.
+  A request reads the sidecar once, then only the rows it returns, by range;
+  slicing the stored ranking equals ranking afresh, because the order is total.
+- `topics.bin` + `topics.json` — the topic model (NMF over the document-term
+  matrix): the document-topic mix as a dense Float32 matrix (one row per DTM
+  document, each summing to 1), with the topic count, the document row labels,
+  and each topic's top terms in the JSON sidecar. Trained at build time and read
+  lazily by the `/topics` and `/topics/mix` routes.
+- `counts.bin` + `counts.json` + `counts-lemma.json` + `counts-exact.json` —
+  every edition's word counts, for keywords and the collocation totals. Per
+  edition, four sparse vectors of (group, count) Uint32 pairs: the edited and
+  original text, each counted by resolved lemma and by exact surface (an edition
+  with no editorial markup shares its edited vectors). Also each kind's sums
+  over the canonical editions and over all of them, and each edition's token
+  count. Every scope these routes take resolves to a set of editions, so a
+  request sums its editions' vectors, or takes a universe total less the
+  editions outside the scope, whichever reads fewer bytes. Within each kind the
+  canonical editions come first, so an author's default scope sits in one or two
+  ranges. The labels files name the groups, and `counts-lemma-of.bin` gives each
+  surface's default lemma group, which collocations count context words under.
+- `pages.json` + `pages/catalogue.json.gz` + `pages/<host>/<work>/<edition>.bin`
+  — every reading response rendered at build time: the catalogue, and per
+  edition its index page, full text, and each section and section full text, in
+  each version, gzipped and packed one object per edition behind a JSON index of
+  byte ranges. A version that differs from the edited one only in its `version`
+  field is not stored; the reader relabels the edited page. `pages.json` maps
+  each work to its canonical edition and each pack's index length. The HTTP
+  server sends a page's bytes as they are (`Content-Encoding: gzip`); the
+  `Computer` methods parse them. `pages/works.bin` holds one JSON entry per work
+  for the compare routes, which diff live: the work's authors and catalogue
+  entry, and the file and byte range of every block its editions' sections name,
+  so a section diff reads only its two sections' blocks.
+- `tokens.bin` + `tokens-original.bin` — the token stream over the edited text
+  (and over the original text of the units with editorial markup): every unit's
+  tokens as surface ids (Uint32), in unit order, so a unit's run starts after
+  the token counts of the units before it. Collocations read their node units'
+  runs and concordance context sorts their occurrences' runs, by range:
+  neighbouring runs as one read, at most 32 reads of at most 4 MB, four held at
+  once, each dropped once visited. Surfaces are folded and sorted, so comparing
+  ids orders context words as comparing the words does.
+- `editions/<author>/<work>/<edition>/blocks.jsonl` + `text.txt` — each compiled
+  block as a JSON line (search hits are read back by byte range), and the
+  extracted plain text of every block (for rebuilding the index and future
+  corpus analysis).
 
 ### The design invariant
 
@@ -290,20 +336,21 @@ must already exist, though). The corpus is compiled into memory only to
 The Worker never checks or rebuilds: CI builds, uploads, and only then deploys.
 
 Every route is answered from the artefacts, and nothing is read until a route
-needs it (serve/tables.ts): the catalogue route reads `catalogue.json`; the
-text/compare routes add the manifest and units, plus block content read lazily
-from each edition's `blocks.jsonl` under a small LRU; search and the statistics
-add the vocabulary and the postings header, then read each query surface's
-postings by byte range; collocations reads the per-edition `tokens.bin` lazily
-under its own LRU. Keywords and the collocation totals tally every posting, so
-they read the whole index (about 80 MB), which the Worker cannot hold; there
-they answer 503 until the count tables (Phase 3a of the Cloudflare plan) replace
-the scan.
+needs it: the catalogue and reading routes read their pre-rendered page (the
+route index, the edition's pack index, one byte range; serve/pages.ts); the
+compare routes read their work's entry in `pages/works.bin`, then their two
+sections' blocks by byte range; search and the statistics add the unit columns,
+then per query word a dictionary shard and one postings list by byte range, and
+the citations of the page's hits; keywords reads only the manifest and the count
+tables; collocations reads the node word's postings, its totals from the count
+tables, and its node units' token runs, streamed in bounded spans; concordance
+reads only its page's blocks, taking a context sort's order from the token
+stream. Nothing reads the whole postings index.
 
-The index is keyed by surface form and queries are expanded through the
-vocabulary, so the exact/spelling/form layers share one index. Search ranks hits
-by BM25 (saturating term frequency, length-normalised by the per-unit token
-counts; the `score` is opaque, only its ordering is contractual). Further
+A query word folds through the register as the corpus did, and each level has
+its own lists, so the exact/spelling/form layers each cost one read. Search
+ranks hits by BM25 (saturating term frequency, length-normalised by the per-unit
+token counts; the `score` is opaque, only its ordering is contractual). Further
 frequency and distribution measures can be derived from the same tables without
 touching the pipeline.
 
@@ -331,9 +378,10 @@ directory).
   diffs, navigation and not-found are all pinned. `cache_test.ts` knows the
   artefact cache exists — it pins the two properties the rest rely on being
   invisible: the codec round-trips, and a stale corpus is rebuilt while a fresh
-  one is not. `tables_test.ts` pins the serve path's laziness, the range-read
-  postings (identical answers), the 503 for the tallies without the whole index,
-  and missing-table reporting; `store_test.ts` the stores' LRUs.
+  one is not. `tables_test.ts` pins the serve path's laziness (search reads only
+  small tables whole, the dictionary and postings by range), that keywords read
+  only the count tables and nothing reads the whole index, and missing-table
+  reporting; `store_test.ts` the block store's LRU and the token streams.
 - **`tests/wiring/`** — thin tests that the servers translate to and from the
   `Computer` correctly, not the corpus behaviour. `http_test.ts` (createHandler:
   routing, query parsing, status codes, headers, the rate limiter with an
@@ -341,12 +389,12 @@ directory).
   real client: tool definitions, argument mapping, dispatch, error wrapping, and
   rendering).
 - **`tests/io_test.ts`** — the real disk adapter (serialize → write → read →
-  parse, byte-range block and postings reads, the freshness/replace guards)
-  against a temp directory. **`tests/blobs_test.ts`** — the in-memory, R2, and
-  Cache API `Blobs` (R2 and the cache faked structurally).
-  **`tests/worker_test.ts`** — the Worker entry in-process with its bindings
-  faked: the build prefix, response caching per build, the 503s, the
-  rate-limiting binding. `wrangler dev` covers the real runtime.
+  parse, the dictionary and postings read back, byte-range block reads, the
+  freshness/replace guards) against a temp directory. **`tests/blobs_test.ts`**
+  — the in-memory, R2, and Cache API `Blobs` (R2 and the cache faked
+  structurally). **`tests/worker_test.ts`** — the Worker entry in-process with
+  its bindings faked: the build prefix, response caching per build (successes
+  only), the rate-limiting binding. `wrangler dev` covers the real runtime.
   **`tests/config_test.ts`** — environment → settings.
 - **`tests/e2e/`** — one spawned-process test per entry point. Each materializes
   the in-memory corpus to a temp directory, then runs `build.ts` / `main.ts`

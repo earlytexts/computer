@@ -16,61 +16,70 @@
  *                    with titles/breadcrumbs/imported flags) whose nodes carry
  *                    the unit indices of their blocks, not the blocks; this is
  *                    what serves the text and compare routes
- *   vocab.json       the type table: distinct surface forms with document/
- *                    collection frequencies, canonical spellings, form buckets
- *                    and citation-form lemmas
- *   units.json       one row per block (columnar): location, token count,
- *                    offsets into the per-edition text and block files
- *   postings.bin     inverted index over the edited reading text: per surface
- *                    type, (unit, position) pairs as little-endian Uint32. The
- *                    position word's high bit (CAP_BIT) flags an occurrence
- *                    whose first letter was a capital, so a case-sensitive
- *                    search can filter postings without re-reading the text
- *   postings-original.bin
- *                    overlay index (same format/vocab) for searching the
- *                    original text: only the units that carry editorial
- *                    markup, with their original-version token positions
- *   overlay.json     { affectedUnits }: the units the overlay covers, so an
- *                    original search reads them from the overlay instead of
- *                    the (edited) primary
- *   dtm.bin          the document-term matrix: one sparse row per (edition,
- *                    section) document of TF-IDF weights over lemma columns, in
- *                    CSR form (row pointers, then column ids, then L2-normalised
- *                    Float32 values). Built here as the substrate for the vector
- *                    routes (similarity, topics); like tokens.bin it is read
- *                    lazily by those routes, not loaded at boot
- *   dtm.json         the DTM's row labels (each document's edition index and
- *                    section path), its column labels (the lemmas), and the
- *                    non-zero count, so dtm.bin can be sliced back into arrays
+ *   units.bin        one row per block, as binary columns (`UnitColumns`):
+ *                    edition, token count, title flag, the byte range of its
+ *                    line in its edition's blocks.jsonl, and where its
+ *                    citation sits in units-cite.jsonl. Read whole, no parse
+ *   units-cite.jsonl each block's citation strings (section path and title,
+ *                    block id) as a JSON line, read by range for the hits a
+ *                    page shows
+ *   dictionary.*, postings-*.bin
+ *                    the query index (see queryIndex.ts): a sharded dictionary
+ *                    and the postings lists, per surface and merged per
+ *                    spelling and lemma key, over the edited text and (the
+ *                    overlay) the original text of the units with editorial
+ *                    markup. Positions carry CAP_BIT, so a case-sensitive
+ *                    search filters without re-reading the text
+ *   overlay.json     { affectedUnits, tokenCounts }: the units the overlay
+ *                    covers, so an original search reads them from the overlay
+ *                    instead of the (edited) primary, and how many tokens each
+ *                    has in the original text
+ *   tokens-original.bin
+ *                    those units' original-text tokens, as tokens.bin is the
+ *                    edited text's (a context sort of the original reads it)
+ *   similar.bin      every similarity target's ranked neighbours, precomputed
+ *                    from the document-term matrix (TF-IDF over lemmas, one
+ *                    row per (edition, section) document; built in memory,
+ *                    not written): per target, up to MAX_SIMILAR (document,
+ *                    score × 10,000) Uint32 pairs, read by range
+ *   similar.json     the similarity index: each document's edition index,
+ *                    section path and title, and per target key where its
+ *                    rows start in similar.bin and how many there are
  *   topics.bin       the topic model's document-topic matrix: one dense row per
  *                    DTM document of its mix over the K topics (Float32, each row
  *                    summing to 1, or 0 for an empty document). Trained at build
  *                    time (NMF over the DTM); read lazily by the topic routes
  *   topics.json      the topic model's metadata: the topic count K, the document
- *                    row labels (same order as dtm.json's), and per topic its
+ *                    row labels (the DTM's documents, in order), and per topic its
  *                    highest-weight lemmas (the topic-term distribution)
+ *   tokens.bin       the token stream over the edited reading text: every
+ *                    unit's tokens as surface ids (Uint32), in unit order, so
+ *                    a unit's run starts after the token counts of the units
+ *                    before it. Read by range (collocation windows and
+ *                    concordance sort keys)
  *   editions/<author>/<work>/<edition>/
- *     blocks.jsonl   one compiled block per line, in unit order (units.json
+ *     blocks.jsonl   one compiled block per line, in unit order (units.bin
  *                    holds byte ranges, so single blocks are read directly)
  *     text.txt       extracted plain text of every unit, "\n"-terminated
- *     tokens.bin     token stream: (surface type, char offset) Uint32 pairs
  *
  * The invariant everything rests on: text.txt is exactly the output of
- * blockText over blocks.jsonl, and every offset in tokens.bin/units.json
- * points into it. The pipeline version (extraction + tokenizer) is stamped
+ * blockText over blocks.jsonl, and tokens.bin holds the tokens the postings'
+ * positions count. The pipeline version (extraction + tokenizer) is stamped
  * into the manifest; artefacts from another version are never served.
  *
- * The serve side (serve/tables.ts) reads these lazily, table by table, through
- * the parsers below: the manifest, catalogue, units, and vocab whole (JSON), the
- * postings by byte range per surface (postingsRanges), block content from
- * blocks.jsonl on demand (by byte range per search hit, or a whole edition at a
- * time for the text and compare routes). The text blobs are not read at all
- * (they exist for future corpus analysis and for rebuilding the index).
+ * The serve side (serve/tables.ts) reads these lazily, table by table: the
+ * manifest and units.bin whole, the dictionary by shard and the postings by
+ * byte range per query word, block content from blocks.jsonl on demand (by
+ * byte range per search hit). The vocabulary itself is not written: the build
+ * folds what the serve side needs of it into the query index and the count
+ * tables. The text blobs are not read at all (they exist for future corpus
+ * analysis and for rebuilding the index).
  */
 
 import type { Reading } from "@earlytexts/corpus/wire";
 import type { AuthorMeta, EditionMeta, WorkMeta } from "../types.ts";
 import { EXTRACTION_VERSION, TOKENIZER_VERSION } from "./text/mod.ts";
+import type { QueryIndexReader } from "./queryIndex.ts";
 
 /** Bump when the Vocab schema changes (invalidates built artefacts).
  * 3: the type table is dictionary-driven — per-surface expanded readings replace
@@ -82,9 +91,16 @@ export const VOCAB_VERSION = 3;
  * directory built before the change is treated as stale and rebuilt. The DTM
  * (dtm.bin/dtm.json) landing took this to 1; the topic model (topics.bin/
  * topics.json) to 2; the borrowed-members field on EditionRef to 3; the
- * per-posting resolved-reading column in postings.bin to 4.
+ * per-posting resolved-reading column in postings.bin to 4; precomputed
+ * similarity (similar.bin/similar.json, replacing dtm.bin/dtm.json) to 5; the
+ * pre-rendered reading pages (pages.json, pages/) to 6; the compare routes'
+ * per-work entries (pages/works.bin) to 7; the count tables (counts.bin,
+ * counts.json, counts-*.json) to 8; one corpus-wide tokens.bin of surface ids
+ * (replacing the per-edition (surface, char offset) streams) to 9; the query
+ * index (dictionary, merged postings) and binary unit columns, replacing
+ * vocab.json, units.json and the per-surface postings files, to 10.
  */
-export const ARTEFACT_VERSION = 4;
+export const ARTEFACT_VERSION = 10;
 export const PIPELINE_VERSION =
   `x${EXTRACTION_VERSION}.t${TOKENIZER_VERSION}.v${VOCAB_VERSION}.a${ARTEFACT_VERSION}`;
 
@@ -137,30 +153,89 @@ export const editionDir = (ref: EditionRef): string =>
 export const ARTEFACT_FILES = {
   manifest: "manifest.json",
   catalogue: "catalogue.json",
-  vocab: "vocab.json",
-  units: "units.json",
-  postings: "postings.bin",
-  postingsOriginal: "postings-original.bin",
+  units: "units.bin",
+  unitsCite: "units-cite.jsonl",
   overlay: "overlay.json",
+  tokens: "tokens.bin",
+  tokensOriginal: "tokens-original.bin",
 } as const;
 
 /**
- * The DTM artefact files. Kept out of ARTEFACT_FILES on purpose: those are the
- * tables every query route reads (serve/tables.ts), whereas the
- * DTM is written at build time and read lazily by the vector routes (item 3/4),
- * exactly as tokens.bin is. The codec (de)serializes it through parseDtm.
+ * The similarity artefact files: every target's ranked neighbours, precomputed
+ * at build time from the DTM (which is not itself written out; nothing serves
+ * it). Kept out of ARTEFACT_FILES: read lazily by `/similar`
+ * alone. similar.json holds the document labels and the target index;
+ * similar.bin the ranked (document, score) pairs, read by range.
  */
-export const DTM_BIN = "dtm.bin";
-export const DTM_JSON = "dtm.json";
+export const SIMILAR_BIN = "similar.bin";
+export const SIMILAR_JSON = "similar.json";
 
 /**
  * The topic-model artefact files, kept out of ARTEFACT_FILES for the same reason
- * the DTM is: they are trained at build time and read lazily by the topic routes
+ * the similarity files are: they are trained at build time and read lazily by the topic routes
  * (item 4), not loaded into memory at boot. The codec (de)serializes them through
  * parseTopics.
  */
 export const TOPICS_BIN = "topics.bin";
 export const TOPICS_JSON = "topics.json";
+
+/**
+ * The count tables: every edition's word counts, so keywords and the
+ * collocation totals sum a scope's editions instead of tallying the whole
+ * postings index. counts.json holds the index (`CountsIndex`); counts.bin the
+ * vectors, each a run of (group, count) Uint32 pairs sorted by group, read by
+ * range. The group labels sit in their own files: lemma groups are the sorted
+ * distinct lemma words (`bucketSurfaces`), exact groups the sorted surfaces.
+ * counts-lemma-of.bin gives each surface's default lemma group (Uint32), which
+ * collocations count context words under.
+ */
+export const COUNTS_BIN = "counts.bin";
+export const COUNTS_JSON = "counts.json";
+export const COUNTS_LEMMA_OF = "counts-lemma-of.bin";
+export const COUNT_LABELS: Record<CountGrouping, string> = {
+  lemma: "counts-lemma.json",
+  exact: "counts-exact.json",
+};
+
+/** What a count groups occurrences under: resolved lemma, or exact surface. */
+export type CountGrouping = "lemma" | "exact";
+
+/** A count table: a text version counted at a grouping. */
+export type CountKind = `${"edited" | "original"}-${CountGrouping}`;
+
+export const COUNT_KINDS: CountKind[] = [
+  "edited-lemma",
+  "edited-exact",
+  "original-lemma",
+  "original-exact",
+];
+
+/** A vector's byte range in counts.bin. */
+export type CountRange = [offset: number, length: number];
+
+/** The count tables' index (counts.json). */
+export type CountsIndex = {
+  /** Groups per grouping: the length of a dense vector. */
+  groups: Record<CountGrouping, number>;
+  /** Edition index -> its (edited) token count, the rate denominator. */
+  tokens: number[];
+  /**
+   * Per kind, edition index -> its vector. An edition with no editorial
+   * markup has one text, so its original ranges are its edited ones.
+   */
+  editions: Record<CountKind, CountRange[]>;
+  /** Per kind, the sums over the canonical editions and over all of them. */
+  universe: Record<CountKind, { canonical: CountRange; all: CountRange }>;
+};
+
+/** The built count tables: the index, its vectors, and the group labels. */
+export type Counts = {
+  index: CountsIndex;
+  bin: Uint32Array;
+  labels: Record<CountGrouping, string[]>;
+  /** Surface id -> the lemma group of its default reading's first word. */
+  lemmaOf: Uint32Array;
+};
 
 /** The serialized artefacts: a relative path -> bytes map (see serializeArtefacts). */
 export type ArtefactFiles = Map<string, Uint8Array>;
@@ -291,7 +366,8 @@ export type Vocab = {
   cf: number[];
 };
 
-/** One row per block of every edition, as parallel (columnar) arrays. */
+/** One row per block of every edition, as parallel (columnar) arrays: the
+ * build's form (the serve side reads `UnitColumns`). */
 export type UnitTable = {
   /** index into manifest.editions */
   edition: number[];
@@ -310,6 +386,32 @@ export type UnitTable = {
   byteLength: number[];
 };
 
+/**
+ * The unit table as the serve side reads it (units.bin): the numeric columns
+ * as typed arrays over the file's bytes, and where each unit's citation sits
+ * in units-cite.jsonl (unit u's line is bytes cite[u]..cite[u + 1] - 1).
+ */
+export type UnitColumns = {
+  edition: Uint32Array;
+  tokenCount: Uint32Array;
+  byteOffset: Uint32Array;
+  byteLength: Uint32Array;
+  cite: Uint32Array;
+  isTitle: Uint8Array;
+};
+
+/** overlay.json: the units with editorial markup, ascending, and each one's
+ * token count in the original text. */
+export type Overlay = { affectedUnits: number[]; tokenCounts: number[] };
+
+/** A unit's citation strings (units-cite.jsonl). */
+export type UnitCitation = {
+  /** "/"-joined section slugs; "" for an edition's own (title) blocks */
+  sectionPath: string;
+  sectionTitle: string;
+  blockId: string;
+};
+
 export type Postings = {
   /** surface index -> first pair index; length = surfaces + 1 */
   offsets: Uint32Array;
@@ -318,26 +420,6 @@ export type Postings = {
   /** the resolved reading of each posting (index into the surface's readings,
    * or READING_EXEMPT), parallel to `pairs` at half its length */
   readings: Uint32Array;
-};
-
-/** One surface's slice of a postings file: its (unit, position) pairs and the
- * resolved reading of each, as in Postings but for that surface alone. */
-export type SurfacePostings = {
-  pairs: Uint32Array;
-  readings: Uint32Array;
-};
-
-/**
- * Serve-time access to a postings file. Queries read only the surfaces they
- * expand to (`surfaces`, by byte range where the store allows); the corpus-wide
- * tallies (keywords, the collocation totals) need every posting at once
- * (`whole`), which a deployment too small to hold the index refuses.
- */
-export type PostingsIndex = {
-  /** The postings of each surface id, in the order given. */
-  surfaces: (ids: number[]) => Promise<SurfacePostings[]>;
-  /** The whole index (rejects where the deployment cannot hold it). */
-  whole: () => Promise<Postings>;
 };
 
 /**
@@ -350,6 +432,25 @@ export type DocRef = {
   edition: number;
   sectionPath: string;
 };
+
+/** A similarity document: its DTM row's (edition, section) and section title. */
+export type SimilarDoc = DocRef & { title: string };
+
+/**
+ * Every similarity target's ranking, precomputed by the build. `targets` maps a
+ * target's key (`similarKey`) to where its rows start in `pairs` (counted in
+ * rows) and how many there are; a target with no indexed text has no entry.
+ * Each row is two words: the result item's first document (an index into
+ * `docs`) and its score × 10,000 (scores are rounded to four places).
+ */
+export type Similarity = {
+  docs: SimilarDoc[];
+  targets: Record<string, [start: number, count: number]>;
+  pairs: Uint32Array;
+};
+
+/** The similarity index (similar.json): everything but the ranked rows. */
+export type SimilarIndex = Omit<Similarity, "pairs">;
 
 /**
  * The document-term matrix in compressed sparse row (CSR) form: rows are the
@@ -406,8 +507,6 @@ export type BuiltEdition = EditionRef & {
   text: string;
   /** Encoded JSON lines (each ending "\n"), one per unit of this edition. */
   blockLines: Uint8Array[];
-  /** (surface index, char offset into text) pairs. */
-  tokens: Uint32Array;
 };
 
 export type Artefacts = {
@@ -421,10 +520,22 @@ export type Artefacts = {
   /** Unit indices that carry editorial markup, ascending. */
   affectedUnits: number[];
   editions: BuiltEdition[];
+  /** Every unit's tokens as surface ids, in unit order (tokens.bin). */
+  tokens: Uint32Array;
+  /** The `affectedUnits`' original-text tokens, likewise. */
+  originalTokens: Uint32Array;
+  /** Each affected unit's original token count, parallel to `affectedUnits`. */
+  originalTokenCounts: number[];
   /** Document-term matrix (TF-IDF), the substrate for similarity and topics. */
   dtm: Dtm;
+  /** Every similarity target's ranked neighbours, from the DTM. */
+  similarity: Similarity;
   /** Topic model (NMF over the DTM): topic-term and document-topic factors. */
   topics: Topics;
+  /** Every edition's word counts, for keywords and the collocation totals. */
+  counts: Counts;
+  /** The query index's files (see queryIndex.ts), ready to write. */
+  queryIndex: ArtefactFiles;
 };
 
 /**
@@ -433,28 +544,21 @@ export type Artefacts = {
  */
 export type ReadingTables = {
   manifest: Manifest;
-  units: UnitTable;
+  units: UnitColumns;
   /** edition index -> its unit indices, in blocks.jsonl line order */
   editionUnits: number[][];
 };
 
 /** Everything the analysis routes (search and the statistics) read. */
 export type ServeArtefacts = ReadingTables & {
-  catalogue: CatalogueArtefact;
-  vocab: Vocab;
-  postings: PostingsIndex;
-  /** Original-text overlay (see Artefacts); empty when nothing is edited. */
-  overlayPostings: PostingsIndex;
-  /** Units the overlay covers — read from it, not `postings`, for original. */
+  /** Units the overlay covers — read from it, not the primary, for original. */
   affectedUnits: Set<number>;
-  /** distinct spelling words across every reading, sorted (query lookup) */
-  spellings: string[];
-  /** distinct lemma words across every reading, sorted (query lookup) */
-  lemmas: string[];
-  /** spelling index -> surfaces some reading of which has that spelling word */
-  spellingSurfaces: number[][];
-  /** lemma index -> surfaces some reading of which has that lemma word */
-  lemmaSurfaces: number[][];
+  /** The overlay's units, ascending, and their original token counts. */
+  overlay: Overlay;
+  /** The citation strings of these units, in order (read by range). */
+  citations: (units: number[]) => Promise<UnitCitation[]>;
+  /** The query index (see queryIndex.ts). */
+  index: QueryIndexReader;
 };
 
 /* ----------------------------- freshness ----------------------------- */
@@ -487,12 +591,61 @@ const concat = (parts: Uint8Array[]): Uint8Array => {
 const asBytes = (array: Uint32Array | Float32Array): Uint8Array =>
   new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
 
-const postingsBytes = (postings: Postings): Uint8Array =>
-  concat([
-    asBytes(postings.offsets),
-    asBytes(postings.pairs),
-    asBytes(postings.readings),
-  ]);
+/**
+ * units.bin and units-cite.jsonl from the build's unit table: the row count,
+ * then the Uint32 columns (edition, token count, byte offset, byte length,
+ * citation offsets — one more than the rows), then the title flags as bytes.
+ */
+const unitFiles = (units: UnitTable): { bin: Uint8Array; cite: Uint8Array } => {
+  const n = units.edition.length;
+  const lines = units.edition.map((_, u) =>
+    encoder.encode(
+      JSON.stringify([
+        units.sectionPath[u],
+        units.sectionTitle[u],
+        units.blockId[u],
+      ]) +
+        "\n",
+    )
+  );
+  const cite = new Uint32Array(n + 1);
+  lines.forEach((line, u) => cite[u + 1] = cite[u] + line.length);
+  const words = new Uint32Array(1 + 4 * n + n + 1);
+  words[0] = n;
+  words.set(units.edition, 1);
+  words.set(units.tokenCount, 1 + n);
+  words.set(units.byteOffset, 1 + 2 * n);
+  words.set(units.byteLength, 1 + 3 * n);
+  words.set(cite, 1 + 4 * n);
+  return {
+    bin: concat([asBytes(words), Uint8Array.from(units.isTitle)]),
+    cite: concat(lines),
+  };
+};
+
+/** Parse units.bin (a whole-file read, so its Uint32 views are aligned). */
+export const parseUnits = (bytes: Uint8Array): UnitColumns => {
+  const words = uint32s(bytes);
+  const n = words[0];
+  const column = (k: number, length = n) =>
+    words.subarray(1 + k * n, 1 + k * n + length);
+  return {
+    edition: column(0),
+    tokenCount: column(1),
+    byteOffset: column(2),
+    byteLength: column(3),
+    cite: column(4, n + 1),
+    isTitle: bytes.subarray((1 + 5 * n + 1) * 4, (1 + 5 * n + 1) * 4 + n),
+  };
+};
+
+/** Parse one unit's citation line (units-cite.jsonl). */
+export const parseCitation = (line: Uint8Array): UnitCitation => {
+  const [sectionPath, sectionTitle, blockId] = JSON.parse(
+    decoder.decode(line),
+  ) as [string, string, string];
+  return { sectionPath, sectionTitle, blockId };
+};
 
 /**
  * Serialize built artefacts to a relative-path -> bytes map: the in-memory
@@ -506,37 +659,40 @@ export const serializeArtefacts = (artefacts: Artefacts): ArtefactFiles => {
     const subdir = editionDir(edition);
     files.set(`${subdir}/blocks.jsonl`, concat(edition.blockLines));
     files.set(`${subdir}/text.txt`, encoder.encode(edition.text));
-    files.set(`${subdir}/tokens.bin`, asBytes(edition.tokens));
   }
-  files.set(ARTEFACT_FILES.postings, postingsBytes(artefacts.postings));
-  files.set(
-    ARTEFACT_FILES.postingsOriginal,
-    postingsBytes(artefacts.overlayPostings),
-  );
+  files.set(ARTEFACT_FILES.tokens, asBytes(artefacts.tokens));
+  files.set(ARTEFACT_FILES.tokensOriginal, asBytes(artefacts.originalTokens));
+  for (const [key, bytes] of artefacts.queryIndex) files.set(key, bytes);
+  const units = unitFiles(artefacts.units);
+  files.set(ARTEFACT_FILES.units, units.bin);
+  files.set(ARTEFACT_FILES.unitsCite, units.cite);
   const json = (value: unknown, pretty = false): Uint8Array =>
     encoder.encode(JSON.stringify(value, null, pretty ? 2 : undefined));
-  const { dtm } = artefacts;
+  const { similarity } = artefacts;
+  files.set(SIMILAR_BIN, asBytes(similarity.pairs));
   files.set(
-    DTM_BIN,
-    concat([asBytes(dtm.rowPtr), asBytes(dtm.cols), asBytes(dtm.vals)]),
+    SIMILAR_JSON,
+    json({ docs: similarity.docs, targets: similarity.targets }),
   );
-  files.set(
-    DTM_JSON,
-    json({ docs: dtm.docs, lemmas: dtm.lemmas, nnz: dtm.cols.length }),
-  );
+  const { counts } = artefacts;
+  files.set(COUNTS_BIN, asBytes(counts.bin));
+  files.set(COUNTS_JSON, json(counts.index));
+  files.set(COUNTS_LEMMA_OF, asBytes(counts.lemmaOf));
+  for (const grouping of ["lemma", "exact"] as const) {
+    files.set(COUNT_LABELS[grouping], json(counts.labels[grouping]));
+  }
   const { topics } = artefacts;
   files.set(TOPICS_BIN, asBytes(topics.mix));
   files.set(
     TOPICS_JSON,
     json({ k: topics.k, docs: topics.docs, terms: topics.terms }),
   );
-  files.set(
-    ARTEFACT_FILES.overlay,
-    json({ affectedUnits: artefacts.affectedUnits }),
-  );
+  const overlay: Overlay = {
+    affectedUnits: artefacts.affectedUnits,
+    tokenCounts: artefacts.originalTokenCounts,
+  };
+  files.set(ARTEFACT_FILES.overlay, json(overlay));
   files.set(ARTEFACT_FILES.catalogue, json(artefacts.catalogue));
-  files.set(ARTEFACT_FILES.vocab, json(artefacts.vocab));
-  files.set(ARTEFACT_FILES.units, json(artefacts.units));
   files.set(ARTEFACT_FILES.manifest, json(artefacts.manifest, true));
   return files;
 };
@@ -546,64 +702,6 @@ export const uint32s = (bytes: Uint8Array): Uint32Array =>
   bytes.byteOffset % 4 === 0
     ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length >>> 2)
     : new Uint32Array(bytes.slice().buffer);
-
-/**
- * The number of Uint32 words at the head of a postings file: the offsets table,
- * one per surface plus a closing total (`split` = surfaces + 1). Reading just
- * these bytes is enough to locate any surface's postings (postingsRanges).
- */
-export const postingsSplit = (vocab: Vocab): number =>
-  vocab.surfaces.length + 1;
-
-/**
- * Where one surface's postings sit in a postings file, given its offsets table:
- * the byte range of its (unit, position) pairs and of its reading column. The
- * file is the offsets, then every pair (grouped by surface), then every
- * reading, all little-endian Uint32 — so both ranges are contiguous.
- */
-export const postingsRanges = (
-  offsets: Uint32Array,
-  id: number,
-): {
-  count: number;
-  pairs: { offset: number; length: number };
-  readings: { offset: number; length: number };
-} => {
-  const split = offsets.length;
-  const total = offsets[split - 1];
-  const first = offsets[id];
-  const count = offsets[id + 1] - first;
-  return {
-    count,
-    pairs: { offset: (split + first * 2) * 4, length: count * 8 },
-    readings: { offset: (split + total * 2 + first) * 4, length: count * 4 },
-  };
-};
-
-/** Parse a whole postings file into its three columns. */
-export const parsePostings = (bytes: Uint8Array, split: number): Postings => {
-  const all = uint32s(bytes);
-  const total = all[split - 1]; // offsets[surfaces] = posting count
-  return {
-    offsets: all.subarray(0, split),
-    pairs: all.subarray(split, split + total * 2),
-    readings: all.subarray(split + total * 2, split + total * 3),
-  };
-};
-
-/** The postings of each surface id, sliced from a whole in-memory index. */
-export const slicePostings = (
-  postings: Postings,
-  ids: number[],
-): SurfacePostings[] =>
-  ids.map((id) => {
-    const first = postings.offsets[id];
-    const end = postings.offsets[id + 1];
-    return {
-      pairs: postings.pairs.subarray(first * 2, end * 2),
-      readings: postings.readings.subarray(first, end),
-    };
-  });
 
 /**
  * Parse the manifest, refusing artefacts from another pipeline version: the
@@ -627,7 +725,7 @@ export const parseManifest = (text: string): Manifest => {
  */
 export const groupEditionUnits = (
   manifest: Manifest,
-  units: UnitTable,
+  units: { edition: ArrayLike<number> },
 ): number[][] => {
   const editionUnits: number[][] = manifest.editions.map(() => []);
   for (let unit = 0; unit < units.edition.length; unit++) {
@@ -684,38 +782,9 @@ export const bucketSurfaces = (
 };
 
 /**
- * Reconstruct the DTM from its two files (the bytes of dtm.json and dtm.bin).
- * The inverse of the DTM half of serializeArtefacts. Read lazily by the vector
- * routes (similarity, topics) — not by the tables loader, which reads only what the
- * search/text routes need. The typed-array views borrow `bin`'s buffer, so it
- * must be 4-byte aligned (a whole-file read is).
- */
-export const parseDtm = (json: Uint8Array, bin: Uint8Array): Dtm => {
-  const meta = JSON.parse(decoder.decode(json)) as {
-    docs: DocRef[];
-    lemmas: string[];
-    nnz: number;
-  };
-  const nDocs = meta.docs.length;
-  const nnz = meta.nnz;
-  const words = new Uint32Array(bin.buffer, bin.byteOffset, nDocs + 1 + nnz);
-  return {
-    docs: meta.docs,
-    lemmas: meta.lemmas,
-    rowPtr: words.subarray(0, nDocs + 1),
-    cols: words.subarray(nDocs + 1, nDocs + 1 + nnz),
-    vals: new Float32Array(
-      bin.buffer,
-      bin.byteOffset + (nDocs + 1 + nnz) * 4,
-      nnz,
-    ),
-  };
-};
-
-/**
  * Reconstruct the topic model from its two files (the bytes of topics.json and
  * topics.bin). The inverse of the topics half of serializeArtefacts. Read lazily
- * by the topic routes, like parseDtm. The Float32 view borrows `bin`'s buffer, so
+ * by the topic routes. The Float32 view borrows `bin`'s buffer, so
  * it must be 4-byte aligned (a whole-file read is).
  */
 export const parseTopics = (json: Uint8Array, bin: Uint8Array): Topics => {

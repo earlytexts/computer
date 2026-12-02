@@ -9,12 +9,12 @@
  * usual way to study how a word is used across a corpus.
  *
  * This module is pure: given a block's extracted text, its tokenization, and an
- * occurrence's start token, it slices the context windows; the orchestration
- * (reading blocks, paginating) lives in api.ts.
+ * occurrence's start token, it slices the context windows; and given a unit's
+ * token stream (surface ids), it records an occurrence's sort key. The
+ * orchestration (reading streams and blocks, paginating) lives in api.ts.
  */
 
 import type { Token } from "@earlytexts/markit";
-import { fold } from "@earlytexts/corpus/wire";
 
 /** How lines are ordered: corpus order, or by the words left/right of the
  * keyword (nearest first). */
@@ -31,9 +31,6 @@ export type LineParts = {
   /** True when context was cut at the word limit rather than the block edge. */
   leftTruncated: boolean;
   rightTruncated: boolean;
-  /** Case-folded context surfaces, nearest-out, used only as sort keys. */
-  leftWords: string[];
-  rightWords: string[];
 };
 
 /**
@@ -53,14 +50,6 @@ export const lineParts = (
   const end = start + phraseLen - 1; // last token of the keyword
   const leftFrom = Math.max(0, start - context);
   const rightTo = Math.min(last, end + context);
-  const leftWords: string[] = [];
-  for (let i = start - 1; i >= leftFrom; i--) {
-    leftWords.push(fold(tokens[i].text));
-  }
-  const rightWords: string[] = [];
-  for (let i = end + 1; i <= rightTo; i++) {
-    rightWords.push(fold(tokens[i].text));
-  }
   return {
     left: start > 0
       ? text.slice(tokens[leftFrom].start, tokens[start - 1].end)
@@ -71,42 +60,40 @@ export const lineParts = (
       : "",
     leftTruncated: leftFrom > 0,
     rightTruncated: rightTo < last,
-    leftWords,
-    rightWords,
   };
 };
 
-/** Lexicographic comparison of two nearest-first context-word lists. */
-const compareWords = (a: string[], b: string[]): number => {
-  const n = Math.max(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    const x = a[i] ?? "";
-    const y = b[i] ?? "";
-    if (x < y) return -1;
-    if (x > y) return 1;
-  }
-  return 0;
-};
-
-/** What `compareLines` needs to order occurrences. */
-export type Sortable = {
-  unitIndex: number;
-  start: number;
-  leftWords: string[];
-  rightWords: string[];
-};
-
 /**
- * Comparator for the chosen sort. `position` is corpus order (block then
- * occurrence); `left`/`right` order by the context words nearest the keyword,
- * falling back to corpus order so the result is stable.
+ * Record an occurrence's sort key at `slot` in `keys` (`depth` ids a slot):
+ * the surface ids of its context words on `side`, nearest first, from its
+ * unit's token stream — the first `depth` of them, none past `window` or the
+ * unit's edge (-1 fills the rest). Surfaces are folded and sorted, so ids
+ * order as the words do, and -1, like a missing word, sorts first: comparing
+ * keys (`compareKeys`) orders as comparing the words does.
  */
-export const compareLines =
-  (sort: Sort) => (a: Sortable, b: Sortable): number =>
-    (sort === "left"
-      ? compareWords(a.leftWords, b.leftWords)
-      : sort === "right"
-      ? compareWords(a.rightWords, b.rightWords)
-      : 0) ||
-    a.unitIndex - b.unitIndex ||
-    a.start - b.start;
+export const recordKey = (
+  keys: Int32Array,
+  slot: number,
+  depth: number,
+  surfaces: ArrayLike<number>,
+  occurrence: { start: number; phraseLen: number; side: "left" | "right" },
+  window: number,
+): void => {
+  const { start, phraseLen, side } = occurrence;
+  for (let i = 0; i < depth; i++) {
+    const at = side === "left" ? start - 1 - i : start + phraseLen + i;
+    keys[slot * depth + i] = i < window && at >= 0 && at < surfaces.length
+      ? surfaces[at]
+      : -1;
+  }
+};
+
+/** Lexicographic comparison of two slots' keys (see `recordKey`). */
+export const compareKeys =
+  (keys: Int32Array, depth: number) => (a: number, b: number): number => {
+    for (let i = 0; i < depth; i++) {
+      const d = keys[a * depth + i] - keys[b * depth + i];
+      if (d !== 0) return d;
+    }
+    return 0;
+  };

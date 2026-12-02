@@ -21,7 +21,7 @@ import { type Blobs, memoryBlobs } from "../src/core/blobs.ts";
 import { type BlockStore, createBlockStore } from "../src/core/serve/store.ts";
 import { loadTables } from "../src/core/serve/tables.ts";
 import { buildArtefactsToDisk } from "../src/core/pipeline.ts";
-import { type Io, openComputer } from "../src/core/mod.ts";
+import { type Io, openComputer, type Pages } from "../src/core/mod.ts";
 import type { CatalogueFile, RawDoc } from "../src/core/build/catalogue.ts";
 import type { Dictionary } from "@earlytexts/corpus/wire";
 import type { Computer } from "../src/types.ts";
@@ -101,10 +101,10 @@ const PATHS = { corpusDir: CORPUS_ROOT, artefactsDir: "memory" };
 /** Open a `Computer` over a corpus map (the shared one by default). */
 export const openTestComputer = async (
   files: Record<string, string> = testCorpus(),
-): Promise<{ computer: Computer; harness: MemoryHarness }> => {
+): Promise<{ computer: Computer; pages: Pages; harness: MemoryHarness }> => {
   const harness = memoryHarness(files);
-  const { computer } = await openComputer(harness.io, PATHS);
-  return { computer, harness };
+  const { computer, pages } = await openComputer(harness.io, PATHS);
+  return { computer, pages, harness };
 };
 
 let shared: Promise<Computer> | undefined;
@@ -157,7 +157,7 @@ export const testData = (): Promise<TestData> =>
 
 /** A unit's extracted text, sliced from the built text blob. */
 export const unitText = (data: TestData, unitIndex: number): string => {
-  const { units, manifest } = data.artefacts;
+  const { units, manifest } = data.built;
   const ref = manifest.editions[units.edition[unitIndex]];
   const edition = data.built.editions.find((e) =>
     e.authors[0] === ref.authors[0] && e.work === ref.work &&

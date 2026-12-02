@@ -22,11 +22,13 @@ import {
   serializeArtefacts,
 } from "./artefacts.ts";
 import { buildArtefacts } from "./build/builder.ts";
+import { buildPages } from "./build/pages.ts";
 import { loadCatalogue } from "./build/catalogue.ts";
 import type { Io } from "./io.ts";
 
 /**
- * Compile the corpus and write every derived artefact to `artefactsDir`,
+ * Compile the corpus and write every derived artefact to `artefactsDir`
+ * (the pre-rendered reading pages included, rendered from the others),
  * returning the built artefacts (for the caller to report stats/warnings).
  * Pass `scan` to reuse a fingerprint already taken; otherwise it is computed.
  */
@@ -39,7 +41,9 @@ export const buildArtefactsToDisk = async (
   const { catalogue, warnings } = await loadCatalogue(io, corpusDir);
   const corpusScan = scan ?? await io.scanCorpus(corpusDir);
   const artefacts = buildArtefacts(catalogue, warnings, corpusScan);
-  await io.writeArtefacts(artefactsDir, serializeArtefacts(artefacts));
+  const files = serializeArtefacts(artefacts);
+  await buildPages(files);
+  await io.writeArtefacts(artefactsDir, files);
   return artefacts;
 };
 
