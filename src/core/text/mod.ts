@@ -29,15 +29,19 @@ export { EXEMPT, resolveTokenReadings, surfaceReadings } from "./readings.ts";
 
 /* search */
 export {
-  lookupId,
   matchRanges,
   occurrences,
   parseQuery,
   scopeEditions,
   search,
-  surfaceIds,
+  wordList,
 } from "./search.ts";
-export type { MatchLevel, SearchHit, SearchOptions } from "./search.ts";
+export type {
+  MatchLevel,
+  SearchHit,
+  SearchOptions,
+  WordList,
+} from "./search.ts";
 
 /* keyness (statistical over-representation) */
 export { keyness } from "./keywords.ts";
@@ -52,6 +56,7 @@ export type {
 export { collocations } from "./collocations.ts";
 export type {
   CollocationCounts,
+  CollocationGroups,
   CollocationOptions,
   CollocationResult,
   CollocationRow,

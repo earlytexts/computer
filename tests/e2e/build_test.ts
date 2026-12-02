@@ -36,8 +36,16 @@ Deno.test("build.ts compiles the corpus and writes artefacts", async () => {
     for (
       const name of [
         "catalogue.json",
-        "vocab.json",
-        "units.json",
+        "units.bin",
+        "units-cite.jsonl",
+        "dictionary.json",
+        "dictionary.bin",
+        "postings-exact.bin",
+        "postings-spelling.bin",
+        "postings-lemma.bin",
+        "postings-original.bin",
+        "tokens.bin",
+        "tokens-original.bin",
         "similar.bin",
         "similar.json",
         "topics.bin",

@@ -29,6 +29,12 @@ import {
   pageJson,
   type Pages,
 } from "../../src/core/serve/pages.ts";
+import {
+  DICTIONARY_BIN,
+  DICTIONARY_JSON,
+  POSTINGS_FILES,
+  POSTINGS_ORIGINAL,
+} from "../../src/core/queryIndex.ts";
 import { testData } from "../helpers.ts";
 
 /**
@@ -63,7 +69,7 @@ const recording = async (): Promise<
 };
 
 Deno.test("a serve-only computer reads each table only when a route needs it", async () => {
-  const { blobs, keys } = await recording();
+  const { blobs, keys, whole } = await recording();
   const computer = serveComputer(blobs);
   assertEquals(keys.size, 0); // opening reads nothing
 
@@ -83,13 +89,33 @@ Deno.test("a serve-only computer reads each table only when a route needs it", a
     ].sort(),
   );
 
-  // Search reads the tables, the vocabulary and the postings (by range); no
-  // route reads the catalogue table (only the page build does).
+  // Search reads the unit columns, the dictionary (a shard by range) and a
+  // merged list (by range), and the citations of its page; no route reads the
+  // catalogue table (only the page build does).
+  const before = new Set(whole);
   await computer.search({ q: "liberty" });
-  assert(keys.has(ARTEFACT_FILES.manifest));
-  assert(keys.has(ARTEFACT_FILES.vocab));
-  assert(keys.has(ARTEFACT_FILES.postings));
+  for (
+    const key of [
+      ARTEFACT_FILES.manifest,
+      ARTEFACT_FILES.units,
+      ARTEFACT_FILES.unitsCite,
+      DICTIONARY_JSON,
+      DICTIONARY_BIN,
+      POSTINGS_FILES.lemma,
+    ]
+  ) assert(keys.has(key), key);
   assert(!keys.has(ARTEFACT_FILES.catalogue));
+  // Only the small tables are read whole; the dictionary, postings and
+  // citations by range.
+  assertEquals(
+    [...whole].filter((key) => !before.has(key)).sort(),
+    [
+      ARTEFACT_FILES.manifest,
+      ARTEFACT_FILES.overlay,
+      ARTEFACT_FILES.units,
+      DICTIONARY_JSON,
+    ].sort(),
+  );
 });
 
 Deno.test("the vector routes read the manifest and their own model, not the index", async () => {
@@ -99,10 +125,11 @@ Deno.test("the vector routes read the manifest and their own model, not the inde
   // section titles).
   const analysisOnly = [
     ARTEFACT_FILES.catalogue,
-    ARTEFACT_FILES.vocab,
     ARTEFACT_FILES.overlay,
-    ARTEFACT_FILES.postings,
-    ARTEFACT_FILES.postingsOriginal,
+    DICTIONARY_JSON,
+    DICTIONARY_BIN,
+    ...Object.values(POSTINGS_FILES),
+    POSTINGS_ORIGINAL,
   ];
   const target = { author: "test", work: "tw" };
 
@@ -158,7 +185,9 @@ Deno.test("keywords read only the count tables, and nothing reads the whole inde
   const other = serveComputer(collocations.blobs);
   assert((await other.collocations({ q: "liberty", min: 1 })).total > 0);
   assert(collocations.keys.has(COUNTS_BIN));
-  assertEquals(collocations.whole.has(ARTEFACT_FILES.postings), false);
+  for (const key of [...Object.values(POSTINGS_FILES), DICTIONARY_BIN]) {
+    assertEquals(collocations.whole.has(key), false, key);
+  }
   assertEquals(collocations.whole.has(COUNTS_BIN), false);
 });
 

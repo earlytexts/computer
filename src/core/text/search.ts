@@ -19,9 +19,13 @@
  *     "hume"). Resolved from a capitalisation bit on every posting (CAP_BIT),
  *     so it stays a pure in-memory filter — no per-hit text reads.
  *
- * The index is keyed by SURFACE form (distinct case-folded spellings); a query
- * word is expanded to every surface sharing its bucket at the chosen level (or
- * to its own surface only, for `exact`). Results can be filtered by author,
+ * A query word is looked up in the query index's dictionary (see
+ * queryIndex.ts) and folded, as the corpus was, to its key at the chosen level:
+ * its own surface for `exact`, else its default reading's spelling or lemma.
+ * The key's list holds the occurrences of every surface sharing that bucket,
+ * merged and sorted, each flagged with its capitalisation and whether it
+ * resolved to the key — so case and the narrow net are bit tests, and phrase
+ * matching walks sorted lists. Results can be filtered by author,
  * work, and edition; a work filter scopes by containment, reaching the
  * editions borrowed into a composite edition (see `scopeEditions`).
  *
@@ -31,7 +35,7 @@
  * occurs in, and its term frequency in a unit is the count of phrase
  * occurrences there. BM25 saturates that term frequency (a fifth occurrence
  * adds far less than the first) and normalises by the unit's length against the
- * corpus average (the per-unit token counts in units.json), so a short block
+ * corpus average (the per-unit token counts in units.bin), so a short block
  * full of the phrase outranks a long one that merely contains it. The phrase's
  * IDF is constant across all of one query's hits, so it never changes their
  * order; it is folded in only to keep the score a well-formed BM25 value. Title
@@ -47,20 +51,16 @@ import {
   type Version as TextVersion,
   wordPattern,
 } from "@earlytexts/markit";
-import {
-  fold,
-  possessiveBase,
-  readingLemma,
-  readingSpelling,
-} from "@earlytexts/corpus/wire";
+import { fold, possessiveBase } from "@earlytexts/corpus/wire";
+import type { EditionRef, ServeArtefacts } from "../artefacts.ts";
 import {
   CAP_BIT,
-  type EditionRef,
-  POSITION_MASK,
-  readingOf,
-  type ServeArtefacts,
-  type SurfacePostings,
-} from "../artefacts.ts";
+  type ListLevel,
+  type ListRef,
+  POSITION_BITS,
+  type QueryIndexReader,
+  RESOLVED_BIT,
+} from "../queryIndex.ts";
 import type { HighlightRange } from "./text.ts";
 import type { MatchLevel, Version } from "../../types.ts";
 
@@ -100,10 +100,10 @@ export type QueryWord = { surface: string; capital: boolean };
  * greedily longest-first) is one word — so the phrase form of a fused unit
  * matches its single token. A run that is no printed unit stays word-by-word.
  */
-export const parseQuery = (
+export const parseQuery = async (
   artefacts: ServeArtefacts,
   q: string,
-): QueryWord[] => {
+): Promise<QueryWord[]> => {
   const words = [...q.matchAll(wordPattern)].map((match) => ({
     // A pasted U+00A0 (extracted text's non-breaking space) joins like `~` in
     // a source text; the surface normalises it to the plain-space form.
@@ -112,7 +112,7 @@ export const parseQuery = (
     start: match.index,
     end: match.index + match[0].length,
   }));
-  const units = multiWordSurfaces(artefacts);
+  const units = await artefacts.index.multiword();
   const out: QueryWord[] = [];
   let i = 0;
   while (i < words.length) {
@@ -138,59 +138,54 @@ export const parseQuery = (
   return out;
 };
 
-/** The vocabulary's multi-word surfaces (the fused units the corpus actually
- * prints), with the longest unit's word count for the fuse scan. */
-const multiWordSurfaces = (
-  artefacts: ServeArtefacts,
-): { surfaces: Set<string>; longest: number } => {
-  const surfaces = new Set<string>();
-  let longest = 1;
-  for (const surface of artefacts.vocab.surfaces) {
-    if (!surface.includes(" ")) continue;
-    surfaces.add(surface);
-    longest = Math.max(longest, surface.split(" ").length);
-  }
-  return { surfaces, longest };
-};
-
 const isCapital = (first: string): boolean =>
   first !== first.toLowerCase() && first === first.toUpperCase();
 
 /* --------------------------- vocabulary lookup ------------------------ */
 
-/** Index of `value` in a sorted array, or undefined. */
-export const lookupId = (
-  sorted: string[],
-  value: string,
-): number | undefined => {
-  let lo = 0;
-  let hi = sorted.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (sorted[mid] < value) lo = mid + 1;
-    else if (sorted[mid] > value) hi = mid - 1;
-    else return mid;
+/** A query word's list: its level, the list (none when the key is unknown),
+ * and the surfaces it covers. */
+export type WordList = { level: ListLevel; ref?: ListRef; members: number[] };
+
+/** The list for one query word at the chosen level: the word's own surface
+ * (`exact`), or the bucket of its folded spelling (`spelling`) or lemma
+ * (`form`) — the wide candidate set, whose occurrences carry the narrow net's
+ * verdict. */
+export const wordList = async (
+  index: QueryIndexReader,
+  surface: string,
+  match: MatchLevel,
+): Promise<WordList> => {
+  if (match === "exact") {
+    const entry = await index.entry(surface);
+    return {
+      level: "exact",
+      ref: entry?.exact,
+      members: entry?.surface === undefined ? [] : [entry.surface[0]],
+    };
   }
-  return undefined;
+  const words = await bucketWords(index, surface);
+  const level = match === "spelling" ? "spelling" : "lemma";
+  const bucket = (await index.entry(words[level]))?.[level];
+  return { level, ref: bucket?.list, members: bucket?.members ?? [] };
 };
 
 /** The query word's bucket words — the spelling and lemma of its own default
- * reading, so a query folds through the register the same way the corpus did.
- * Identity (the word itself) when the query is not a registered/printed
- * surface, so a modern spelling still finds its archaic variants. A fused
- * multi-word query ("a priori") carries its full reading strings, matched
- * whole (see `surfaceIds`). */
-const bucketWords = (
-  artefacts: ServeArtefacts,
+ * reading, so a query folds through the register the same way the corpus did:
+ * its first word's for a one-word surface (so either half of a contraction
+ * finds it), the whole reading's for a fused multi-word query ("a priori").
+ * Identity (the word itself) when the query is not a printed surface, so a
+ * modern spelling still finds its archaic variants. */
+const bucketWords = async (
+  index: QueryIndexReader,
   surface: string,
-): { spelling: string; lemma: string } => {
-  const id = lookupId(artefacts.vocab.surfaces, surface);
-  if (id === undefined) return possessiveBucket(artefacts, surface);
-  const reading = artefacts.vocab.readings[id][0];
-  if (surface.includes(" ")) {
-    return { spelling: readingSpelling(reading), lemma: readingLemma(reading) };
-  }
-  return reading[0];
+): Promise<{ spelling: string; lemma: string }> => {
+  const found = (await index.entry(surface))?.surface;
+  if (found === undefined) return possessiveBucket(index, surface);
+  const [, spelling, lemma, wholeSpelling, wholeLemma] = found;
+  return surface.includes(" ")
+    ? { spelling: wholeSpelling, lemma: wholeLemma }
+    : { spelling, lemma };
 };
 
 /** Bucket words for a query that is no printed surface: the possessive rule
@@ -199,132 +194,35 @@ const bucketWords = (
  * `bishop's` reaches `bishop` even where the possessive itself never occurs;
  * else identity, so a modern spelling still finds its archaic variants. (A
  * possessive that occurs is already a surface, resolved by `bucketWords`.) */
-const possessiveBucket = (
-  artefacts: ServeArtefacts,
+const possessiveBucket = async (
+  index: QueryIndexReader,
   surface: string,
-): { spelling: string; lemma: string } => {
+): Promise<{ spelling: string; lemma: string }> => {
   const base = possessiveBase(surface);
   if (base !== undefined) {
-    const id = lookupId(artefacts.vocab.surfaces, base);
-    if (id !== undefined) {
-      const reading = artefacts.vocab.readings[id][0];
-      const clitic = surface.slice(base.length);
+    const found = (await index.entry(base))?.surface;
+    if (found !== undefined) {
       return {
-        spelling: readingSpelling(reading) + clitic,
-        lemma: readingLemma(reading),
+        spelling: found[3] + surface.slice(base.length),
+        lemma: found[4],
       };
     }
   }
   return { spelling: surface, lemma: surface };
 };
 
-/** Surface ids matching one query word at the chosen level: the word's own
- * surface (`exact`), or every surface some reading of which shares the query's
- * spelling (`spelling`) or lemma (`form`) — a single word by the per-word
- * buckets (so either half of a fused unit finds it), a fused multi-word query
- * by its full reading string (bucket candidates from its first word, filtered
- * whole, so "a priori" finds fused units and not every surface containing
- * "a"). This is the wide candidate set; the `resolved` (narrow) option filters
- * its postings per occurrence. */
-export const surfaceIds = (
-  artefacts: ServeArtefacts,
-  surface: string,
-  match: MatchLevel,
-): number[] => {
-  const { vocab, spellings, lemmas, spellingSurfaces, lemmaSurfaces } =
-    artefacts;
-  if (match === "exact") {
-    const id = lookupId(vocab.surfaces, surface);
-    return id === undefined ? [] : [id];
-  }
-  const words = bucketWords(artefacts, surface);
-  const target = match === "spelling" ? words.spelling : words.lemma;
-  const [keys, buckets] = match === "spelling"
-    ? [spellings, spellingSurfaces]
-    : [lemmas, lemmaSurfaces];
-  const id = lookupId(keys, target.split(" ")[0]);
-  const candidates = id === undefined ? [] : buckets[id];
-  if (!target.includes(" ")) return candidates;
-  const whole = match === "spelling" ? readingSpelling : readingLemma;
-  return candidates.filter((candidate) =>
-    vocab.readings[candidate].some((reading) => whole(reading) === target)
-  );
-};
-
 /* ------------------------------ postings ------------------------------ */
 
-const positionOf = (packed: number): number => packed & POSITION_MASK;
-const isCapitalPosting = (packed: number): boolean => packed >= CAP_BIT;
+/** Occurrences as (unit, position) pairs, sorted by unit then position. */
+type Slot = Uint32Array;
 
-/** Map of unitIndex -> matched token positions. */
-type Slot = Map<number, number[]>;
-
-/** A per-occurrence filter for the narrow (`resolved`) net: accept a posting
- * (surface id, its stored reading value) only when its reading is the query. */
-type Accept = (id: number, reading: number) => boolean;
+const EMPTY: Slot = new Uint32Array(0);
 
 /**
- * Add the (unit, position) pairs of each surface's postings to `out` (`ids`
- * runs parallel to `postings`, naming each one's surface), skipping any unit in
- * `skip`, any posting whose capitalisation bit disagrees (when
- * `requireCapital` is set), and — for the narrow net — any posting `accept`
- * rejects. Positions are stored with CAP_BIT masked off.
- */
-const collectPostings = (
-  postings: SurfacePostings[],
-  ids: number[],
-  out: Slot,
-  requireCapital: boolean | undefined,
-  accept?: Accept,
-  skip?: Set<number>,
-): void => {
-  postings.forEach(({ pairs, readings }, k) => {
-    const id = ids[k];
-    for (let p = 0; p < readings.length; p++) {
-      const unit = pairs[p * 2];
-      if (skip !== undefined && skip.has(unit)) continue;
-      const packed = pairs[p * 2 + 1];
-      if (
-        requireCapital !== undefined &&
-        isCapitalPosting(packed) !== requireCapital
-      ) continue;
-      if (accept !== undefined && !accept(id, readings[p])) continue;
-      const position = positionOf(packed);
-      const positions = out.get(unit);
-      if (positions === undefined) out.set(unit, [position]);
-      else positions.push(position);
-    }
-  });
-};
-
-/** The narrow-net filter for one query word, or undefined when the net is wide
- * (or `exact`, which is already verbatim): accept a posting only when its
- * resolved reading carries the query's spelling (`spelling`) or lemma (`form`). */
-const narrowAccept = (
-  artefacts: ServeArtefacts,
-  surface: string,
-  options: SearchOptions,
-): Accept | undefined => {
-  if (!options.resolved || options.match === "exact") return undefined;
-  const words = bucketWords(artefacts, surface);
-  const target = options.match === "spelling" ? words.spelling : words.lemma;
-  const field = options.match === "spelling" ? "spelling" : "lemma";
-  // A fused multi-word query compares whole reading strings; a single word
-  // matches any word of the resolved reading (so a half still matches a unit).
-  if (target.includes(" ")) {
-    const whole = options.match === "spelling" ? readingSpelling : readingLemma;
-    return (id, reading) =>
-      whole(readingOf(artefacts.vocab, id, reading)) === target;
-  }
-  return (id, reading) =>
-    readingOf(artefacts.vocab, id, reading).some((w) => w[field] === target);
-};
-
-/**
- * Postings for one query word in the requested version. The primary index is
- * the edited reading text; for `original` the units that carry editorial
- * markup come from the overlay instead (with original-version positions), so
- * phrase matching stays consistent within every unit.
+ * One query word's occurrences in the requested version, as a slot. The
+ * primary lists are the edited reading text; for `original` the units that
+ * carry editorial markup come from the overlay instead (with original-version
+ * positions), so phrase matching stays consistent within every unit.
  */
 const slotPostings = async (
   artefacts: ServeArtefacts,
@@ -332,55 +230,103 @@ const slotPostings = async (
   options: SearchOptions,
   version: Version,
 ): Promise<Slot> => {
-  const ids = surfaceIds(artefacts, word.surface, options.match);
-  const requireCapital = options.caseSensitive ? word.capital : undefined;
-  const accept = narrowAccept(artefacts, word.surface, options);
-  const out: Slot = new Map();
-  const primary = await artefacts.postings.surfaces(ids);
-  if (version === "original") {
-    collectPostings(
-      primary,
-      ids,
-      out,
-      requireCapital,
-      accept,
-      artefacts.affectedUnits,
-    );
-    collectPostings(
-      await artefacts.overlayPostings.surfaces(ids),
-      ids,
-      out,
-      requireCapital,
-      accept,
-    );
-  } else {
-    collectPostings(primary, ids, out, requireCapital, accept);
+  const { index, affectedUnits } = artefacts;
+  const { level, ref } = await wordList(index, word.surface, options.match);
+  if (ref === undefined) return EMPTY;
+  const keep = keeper(
+    options.caseSensitive ? word.capital : undefined,
+    // `exact` is already verbatim; its lists carry no narrow verdict.
+    options.resolved && level !== "exact",
+  );
+  if (version !== "original") {
+    return filterList(await index.list(level, ref, "edited"), keep);
+  }
+  const [primary, overlay] = await Promise.all([
+    index.list(level, ref, "edited"),
+    index.list(level, ref, "original"),
+  ]);
+  return mergeSlots(
+    filterList(primary, keep, affectedUnits),
+    filterList(overlay, keep),
+  );
+};
+
+/** Which occurrences a word keeps: their capital flag must agree (when
+ * `requireCapital` is set), and for the narrow net they must have resolved to
+ * the key. */
+const keeper =
+  (requireCapital: boolean | undefined, narrow: boolean) =>
+  (word: number): boolean =>
+    (requireCapital === undefined || (word >= CAP_BIT) === requireCapital) &&
+    (!narrow || (word & RESOLVED_BIT) !== 0);
+
+/** A list's kept occurrences, outside `skip`, with the flags masked off. */
+const filterList = (
+  list: Uint32Array,
+  keep: (word: number) => boolean,
+  skip?: Set<number>,
+): Slot => {
+  const out = new Uint32Array(list.length);
+  let n = 0;
+  for (let i = 0; i < list.length; i += 2) {
+    if (skip?.has(list[i]) || !keep(list[i + 1])) continue;
+    out[n++] = list[i];
+    out[n++] = list[i + 1] & POSITION_BITS;
+  }
+  return out.subarray(0, n);
+};
+
+/** Two sorted slots as one. */
+const mergeSlots = (a: Slot, b: Slot): Slot => {
+  const out = new Uint32Array(a.length + b.length);
+  let i = 0;
+  let j = 0;
+  let n = 0;
+  while (i < a.length || j < b.length) {
+    const takeA = j >= b.length ||
+      (i < a.length && compare(a[i], a[i + 1], b[j], b[j + 1]) < 0);
+    const [from, at] = takeA ? [a, i] : [b, j];
+    out[n++] = from[at];
+    out[n++] = from[at + 1];
+    if (takeA) i += 2;
+    else j += 2;
   }
   return out;
 };
+
+/** Order of two occurrences: by unit, then position. */
+const compare = (u1: number, p1: number, u2: number, p2: number): number =>
+  u1 - u2 || p1 - p2;
 
 /* ------------------------------ matching ------------------------------ */
 
 /**
  * Units where the phrase occurs, mapped to the positions of every matched
- * token (so a unit with two occurrences carries both runs). A single-word
- * phrase is just its slot; otherwise a start position in slot 0 matches when
- * slot i holds start + i for every later slot.
+ * token (so a unit with two occurrences carries both runs). A start in slot 0
+ * matches when slot i holds start + i in the same unit for every later slot;
+ * the slots are sorted, so each is walked once, in step with slot 0.
  */
-const phraseMatches = (slots: Slot[]): Slot => {
-  if (slots.length === 1) return slots[0];
-  const out: Slot = new Map();
-  for (const [unit, starts] of slots[0]) {
-    const matched: number[] = [];
-    for (const start of starts) {
-      const ok = slots.every((slot, i) =>
-        i === 0 || (slot.get(unit)?.includes(start + i) ?? false)
-      );
-      if (ok) {
-        for (let i = 0; i < slots.length; i++) matched.push(start + i);
-      }
+const phraseMatches = (slots: Slot[]): Map<number, number[]> => {
+  const out = new Map<number, number[]>();
+  const at = slots.map(() => 0);
+  const [first] = slots;
+  for (let s = 0; s < first.length; s += 2) {
+    const unit = first[s];
+    const start = first[s + 1];
+    let ok = true;
+    for (let i = 1; i < slots.length && ok; i++) {
+      const slot = slots[i];
+      while (
+        at[i] < slot.length &&
+        compare(slot[at[i]], slot[at[i] + 1], unit, start + i) < 0
+      ) at[i] += 2;
+      ok = at[i] < slot.length && slot[at[i]] === unit &&
+        slot[at[i] + 1] === start + i;
     }
-    if (matched.length > 0) out.set(unit, matched);
+    if (!ok) continue;
+    const positions = out.get(unit) ?? [];
+    for (let i = 0; i < slots.length; i++) positions.push(start + i);
+    out.set(unit, positions);
   }
   return out;
 };
@@ -507,14 +453,14 @@ export const search = async (
   options: SearchOptions = DEFAULT_OPTIONS,
   version: Version = "edited",
 ): Promise<SearchHit[]> => {
-  const words = parseQuery(artefacts, q);
+  const words = await parseQuery(artefacts, q);
   if (words.length === 0) return [];
   // Every word's postings are read at once (in a Worker, parallel R2 ranges).
   const slots = await Promise.all(
     words.map((word) => slotPostings(artefacts, word, options, version)),
   );
   // A phrase can only match where every word does, so bail at the first gap.
-  if (slots.some((slot) => slot.size === 0)) return [];
+  if (slots.some((slot) => slot.length === 0)) return [];
   const candidates = phraseMatches(slots);
 
   const { units, manifest } = artefacts;

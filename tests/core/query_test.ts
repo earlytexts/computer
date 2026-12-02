@@ -13,7 +13,7 @@ import { testComputer, testData } from "../helpers.ts";
 
 const surfaces = async (q: string): Promise<string[]> => {
   const { artefacts } = await testData();
-  return parseQuery(artefacts, q).map((word) => word.surface);
+  return (await parseQuery(artefacts, q)).map((word) => word.surface);
 };
 
 Deno.test("parseQuery segments with markit's word alphabet and folds", async () => {
@@ -49,7 +49,7 @@ Deno.test("parseQuery fuses a run matching a printed multi-word surface", async 
 
 Deno.test("the capitalisation bit of a fused word is its first word's", async () => {
   const { artefacts } = await testData();
-  const words = parseQuery(artefacts, "A priori");
+  const words = await parseQuery(artefacts, "A priori");
   assertEquals(words, [{ surface: "a priori", capital: true }]);
 });
 

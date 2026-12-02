@@ -20,7 +20,8 @@ import {
 } from "./store.ts";
 import { createCountStore } from "./counts.ts";
 import { type Page, pageJson, type Pages } from "./pages.ts";
-import { once, type Tables } from "./tables.ts";
+import { once } from "./memo.ts";
+import type { Tables } from "./tables.ts";
 import {
   collocationsResponse,
   compareResponse,
@@ -47,9 +48,10 @@ export const localComputer = (
   const store = once(async () =>
     createBlockStore(await tables.reading(), blobs)
   );
-  const tokens = once(async () =>
-    createTokenStore((await tables.reading()).units, blobs)
-  );
+  const tokens = once(async () => {
+    const { units, overlay } = await tables.analysis();
+    return createTokenStore(units, overlay, blobs);
+  });
   const similarStore = createSimilarStore(blobs);
   const topics = createTopicsStore(blobs);
   const counts = createCountStore(blobs, tables.manifest);

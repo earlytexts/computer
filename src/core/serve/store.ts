@@ -16,6 +16,7 @@ import {
   type CatalogueArtefact,
   editionDir,
   type EditionEntry,
+  type Overlay,
   parseTopics,
   type ReadingTables,
   SIMILAR_BIN,
@@ -26,11 +27,10 @@ import {
   TOPICS_BIN,
   TOPICS_JSON,
   uint32s,
-  type UnitTable,
   type WorkEntry,
 } from "../artefacts.ts";
 import { type Blobs, eachRange, required } from "../blobs.ts";
-import { once } from "./tables.ts";
+import { once } from "./memo.ts";
 
 /* --------------------------- block store ----------------------------- */
 
@@ -129,12 +129,15 @@ export const createBlockStore = (
  */
 export type TokenStore = {
   /**
-   * Visit each unit's tokens (surface ids, in reading order). Units are
+   * Visit each unit's tokens (surface ids, in reading order) in a text
+   * version: the edited text's, or the original's (which differs only in the
+   * units with editorial markup, read from tokens-original.bin). Units are
    * visited in no set order; the ids are valid only during the visit.
    */
   each: (
     units: number[],
     visit: (unit: number, surfaces: Uint32Array) => void,
+    version?: "edited" | "original",
   ) => Promise<void>;
 };
 
@@ -147,24 +150,60 @@ const TOKEN_READS = {
 };
 
 export const createTokenStore = (
-  units: UnitTable,
+  units: { tokenCount: ArrayLike<number> },
+  overlay: Overlay,
   blobs: Blobs,
 ): TokenStore => {
-  // Byte offset of every unit's run in the stream.
-  const start = new Float64Array(units.tokenCount.length);
-  for (let unit = 1; unit < start.length; unit++) {
-    start[unit] = start[unit - 1] + units.tokenCount[unit - 1] * 4;
-  }
+  // Byte range of every unit's run in the edited stream, and of each overlay
+  // unit's in the original one.
+  const edited = runs(units.tokenCount);
+  const original = new Map<number, [number, number]>();
+  runs(overlay.tokenCounts).forEach((range, i) =>
+    original.set(overlay.affectedUnits[i], range)
+  );
+  const read = (
+    key: string,
+    wanted: number[],
+    range: (unit: number) => [number, number],
+    visit: (unit: number, surfaces: Uint32Array) => void,
+  ) =>
+    eachRange(
+      blobs,
+      key,
+      wanted.map(range),
+      TOKEN_READS,
+      (i, bytes) => visit(wanted[i], uint32s(bytes)),
+    );
   return {
-    each: (wanted, visit) =>
-      eachRange(
-        blobs,
-        ARTEFACT_FILES.tokens,
-        wanted.map((unit) => [start[unit], units.tokenCount[unit] * 4]),
-        TOKEN_READS,
-        (i, bytes) => visit(wanted[i], uint32s(bytes)),
-      ),
+    each: async (wanted, visit, version = "edited") => {
+      const fromOriginal = version === "original"
+        ? wanted.filter((unit) => original.has(unit))
+        : [];
+      const rest = fromOriginal.length === 0
+        ? wanted
+        : wanted.filter((unit) => !original.has(unit));
+      await Promise.all([
+        read(ARTEFACT_FILES.tokens, rest, (unit) => edited[unit], visit),
+        read(
+          ARTEFACT_FILES.tokensOriginal,
+          fromOriginal,
+          (unit) => original.get(unit)!,
+          visit,
+        ),
+      ]);
+    },
   };
+};
+
+/** Consecutive runs of these many Uint32 tokens, as byte ranges. */
+const runs = (counts: ArrayLike<number>): [number, number][] => {
+  const out: [number, number][] = [];
+  let at = 0;
+  for (let i = 0; i < counts.length; i++) {
+    out.push([at, counts[i] * 4]);
+    at += counts[i] * 4;
+  }
+  return out;
 };
 
 /* -------------------------- similarity store ------------------------- */

@@ -3,18 +3,19 @@
  * the life of the instance (in a Worker, the isolate). Nothing is read until a
  * route asks for it, and each route asks only for what it needs:
  *
- *   manifest()   manifest.json                     the vector routes
+ *   manifest()   manifest.json                     the vector routes, keywords
  *   catalogue()  catalogue.json                    the page build (no route
  *                                                  reads it: the reading and
  *                                                  compare routes use pages)
- *   reading()    manifest + units                  the block and token stores
- *   analysis()   + vocab, overlay, and the         search and the statistics
- *                postings header
+ *   reading()    manifest + units.bin              the block and token stores
+ *   analysis()   + overlay.json, the citation and  search and the statistics
+ *                dictionary readers
  *
- * The postings themselves are never read whole: the header (the per-surface
- * offsets table) is read once, then each query reads just its surfaces' pairs
- * and readings by byte range. The corpus-wide tallies (keywords, collocation
- * totals) sum the count tables instead (counts.ts).
+ * Nothing here is parsed beyond the manifest and two small JSON files: the
+ * unit table is binary columns, the dictionary is read a shard at a time, and
+ * the postings and citations by range for just what a request needs (see
+ * queryIndex.ts). The corpus-wide tallies (keywords, collocation totals) sum
+ * the count tables instead (counts.ts).
  *
  * Every table rests on the manifest, so its pipeline-version check runs before
  * any other table is trusted.
@@ -22,25 +23,20 @@
 
 import {
   ARTEFACT_FILES,
-  bucketSurfaces,
   type CatalogueArtefact,
   groupEditionUnits,
   type Manifest,
+  type Overlay,
+  parseCitation,
   parseManifest,
-  parsePostings,
-  type Postings,
-  type PostingsIndex,
-  postingsRanges,
-  postingsSplit,
+  parseUnits,
   type ReadingTables,
   type ServeArtefacts,
-  slicePostings,
-  type SurfacePostings,
-  uint32s,
-  type UnitTable,
-  type Vocab,
+  type UnitColumns,
 } from "../artefacts.ts";
-import { type Blobs, required } from "../blobs.ts";
+import { type Blobs, readRanges, required } from "../blobs.ts";
+import { once } from "./memo.ts";
+import { createQueryIndex } from "./queryIndex.ts";
 
 export type Tables = {
   /** The edition list (its pipeline version checked). */
@@ -56,8 +52,6 @@ export type Tables = {
 export const loadTables = (blobs: Blobs): Tables => {
   const text = async (key: string): Promise<string> =>
     required(key, await blobs.getText(key));
-  const json = async <T>(key: string): Promise<T> =>
-    JSON.parse(await text(key)) as T;
 
   const manifest = once(async () =>
     parseManifest(await text(ARTEFACT_FILES.manifest))
@@ -66,98 +60,45 @@ export const loadTables = (blobs: Blobs): Tables => {
   const checked = <T>(key: string) =>
     once(async () => {
       await manifest();
-      return json<T>(key);
+      return JSON.parse(await text(key)) as T;
     });
   const catalogue = checked<CatalogueArtefact>(ARTEFACT_FILES.catalogue);
-  const units = checked<UnitTable>(ARTEFACT_FILES.units);
-  const vocab = checked<Vocab>(ARTEFACT_FILES.vocab);
-  const overlay = checked<{ affectedUnits: number[] }>(ARTEFACT_FILES.overlay);
+  const overlay = checked<Overlay>(ARTEFACT_FILES.overlay);
 
   const reading = once(async (): Promise<ReadingTables> => {
-    const [m, u] = await Promise.all([manifest(), units()]);
-    return { manifest: m, units: u, editionUnits: groupEditionUnits(m, u) };
+    const [m, bytes] = await Promise.all([
+      manifest(),
+      blobs.get(ARTEFACT_FILES.units),
+    ]);
+    const units = parseUnits(required(ARTEFACT_FILES.units, bytes));
+    return { manifest: m, units, editionUnits: groupEditionUnits(m, units) };
   });
 
   const analysis = once(async (): Promise<ServeArtefacts> => {
-    const [tables, voc, over, overlayBytes] = await Promise.all([
-      reading(),
-      vocab(),
-      overlay(),
-      blobs.get(ARTEFACT_FILES.postingsOriginal),
-    ]);
-    const split = postingsSplit(voc);
-    const overlayPostings = parsePostings(
-      required(ARTEFACT_FILES.postingsOriginal, overlayBytes),
-      split,
-    );
+    const [tables, over] = await Promise.all([reading(), overlay()]);
     return {
       ...tables,
-      vocab: voc,
-      postings: rangePostings(blobs, ARTEFACT_FILES.postings, split),
-      overlayPostings: memoryPostings(overlayPostings),
       affectedUnits: new Set(over.affectedUnits),
-      ...bucketSurfaces(voc),
+      overlay: over,
+      citations: citations(blobs, tables.units),
+      index: createQueryIndex(blobs),
     };
   });
 
   return { manifest, catalogue, reading, analysis };
 };
 
-/**
- * A memoised async thunk: the first call starts the work and every call shares
- * it. A failure is not memoised, so a transient read error costs one request,
- * not the rest of the isolate's life.
- */
-export const once = <T>(load: () => Promise<T>): () => Promise<T> => {
-  let cached: Promise<T> | undefined;
-  return () =>
-    cached ??= load().catch((error) => {
-      cached = undefined;
-      throw error;
-    });
-};
+/** Citation lines this close together are read as one request. */
+const CITE_READS = { gap: 4096, maxReads: 8 };
 
-/** A PostingsIndex over a postings file already in memory (the overlay). */
-const memoryPostings = (postings: Postings): PostingsIndex => ({
-  surfaces: (ids) => Promise.resolve(slicePostings(postings, ids)),
-});
-
-const EMPTY: SurfacePostings = {
-  pairs: new Uint32Array(0),
-  readings: new Uint32Array(0),
-};
-
-/**
- * A PostingsIndex that reads a postings file by byte range: the offsets header
- * once, then two ranges (pairs, readings) per surface asked for, all issued in
- * parallel.
- */
-const rangePostings = (
-  blobs: Blobs,
-  key: string,
-  split: number,
-): PostingsIndex => {
-  const header = once(async () =>
-    uint32s(required(key, await blobs.getRange(key, 0, split * 4)))
-  );
-  const range = async (r: { offset: number; length: number }) =>
-    uint32s(required(key, await blobs.getRange(key, r.offset, r.length)));
-  const surface = async (
-    offsets: Uint32Array,
-    id: number,
-  ): Promise<SurfacePostings> => {
-    const ranges = postingsRanges(offsets, id);
-    if (ranges.count === 0) return EMPTY;
-    const [pairs, readings] = await Promise.all([
-      range(ranges.pairs),
-      range(ranges.readings),
-    ]);
-    return { pairs, readings };
-  };
-  return {
-    surfaces: async (ids) => {
-      const offsets = await header();
-      return Promise.all(ids.map((id) => surface(offsets, id)));
-    },
-  };
-};
+/** Units' citation strings, read by range from units-cite.jsonl. */
+const citations = (blobs: Blobs, units: UnitColumns) =>
+async (
+  wanted: number[],
+) =>
+  (await readRanges(
+    blobs,
+    ARTEFACT_FILES.unitsCite,
+    wanted.map((u) => [units.cite[u], units.cite[u + 1] - units.cite[u]]),
+    CITE_READS,
+  )).map(parseCitation);

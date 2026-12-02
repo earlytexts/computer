@@ -5,9 +5,9 @@
  * adapter does the disk writes.
  *
  * The invariant everything rests on: text.txt is exactly markit's extracted
- * text over blocks.jsonl, and every offset in units.json points into it; the
- * token stream (tokens.bin) holds the same tokens the postings' positions
- * count. The pipeline version (extraction + tokenizer) is stamped into the
+ * text over blocks.jsonl, and every character offset in the unit table points
+ * into it; the token stream (tokens.bin) holds the same tokens the postings'
+ * positions count. The pipeline version (extraction + tokenizer) is stamped into the
  * manifest; artefacts from another version are never served.
  */
 
@@ -62,6 +62,7 @@ import {
   type Vocab,
 } from "../artefacts.ts";
 import { buildCounts } from "./counts.ts";
+import { buildQueryIndex } from "./queryIndex.ts";
 
 /* ------------------------------- build ------------------------------- */
 
@@ -753,6 +754,10 @@ export const buildArtefacts = (
   let totalTokens = 0;
   // Every unit's tokens as interim surface ids, in unit order (tokens.bin).
   const tokenStream: number[] = [];
+  // The original text's tokens of the units in the overlay, in unit order
+  // (tokens-original.bin), and how many each unit has.
+  const originalStream: number[] = [];
+  const originalTokenCounts: number[] = [];
 
   // Block (by identity) -> its unit index. Composite editions splice the same
   // child block objects into several parents, so this resolves a borrowed
@@ -827,6 +832,7 @@ export const buildArtefacts = (
           dictionary,
           overrides,
         );
+        originalTokenCounts.push(originalTokens.length);
         for (let position = 0; position < originalTokens.length; position++) {
           const token = originalTokens[position];
           // intern() without record(): the surface enters the vocabulary so
@@ -837,6 +843,7 @@ export const buildArtefacts = (
           // manuscript layer. Do not replace this with record() without updating
           // the statistical semantics throughout.
           const tempId = intern(fold(token.text));
+          originalStream.push(tempId);
           overlayPostings[tempId].push(
             unitIndex,
             isCapital(originalText[token.start])
@@ -983,9 +990,15 @@ export const buildArtefacts = (
     catalogue: catalogueArtefact,
     editions,
     tokens: Uint32Array.from(tokenStream, (tempId) => tempToFinal[tempId]),
+    originalTokens: Uint32Array.from(
+      originalStream,
+      (tempId) => tempToFinal[tempId],
+    ),
+    originalTokenCounts,
     dtm,
     similarity: buildSimilarity(dtm, editionRefs, units),
     topics: buildTopics(dtm),
     counts: buildCounts(source),
+    queryIndex: buildQueryIndex(vocab, postings, overlay),
   };
 };

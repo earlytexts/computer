@@ -22,14 +22,17 @@ Deno.test("io round-trips artefacts through a directory", async () => {
     const blobs = denoIo.blobs(dir);
     const artefacts = await loadTables(blobs).analysis();
     assertEquals(artefacts.manifest, data.artefacts.manifest);
-    assertEquals(artefacts.vocab, data.artefacts.vocab);
     assertEquals(artefacts.units, data.artefacts.units);
-    // The postings read back by range match the in-memory build's.
-    const ids = data.artefacts.vocab.surfaces.map((_, id) => id);
-    assertEquals(
-      await artefacts.postings.surfaces(ids),
-      await data.artefacts.postings.surfaces(ids),
-    );
+    // Every surface's dictionary entry and list read back as the in-memory
+    // build's do.
+    for (const surface of data.built.vocab.surfaces) {
+      const entry = await artefacts.index.entry(surface);
+      assertEquals(entry, await data.artefacts.index.entry(surface));
+      assertEquals(
+        await artefacts.index.list("exact", entry!.exact!, "edited"),
+        await data.artefacts.index.list("exact", entry!.exact!, "edited"),
+      );
+    }
 
     // Block content reads back from the per-edition files by byte range.
     const store = createBlockStore(artefacts, blobs);
@@ -48,7 +51,7 @@ Deno.test("fsBlobs reads null for anything absent", async () => {
   const blobs = fsBlobs("/no/such/computer-dir");
   assertEquals(await blobs.get(ARTEFACT_FILES.manifest), null);
   assertEquals(await blobs.getText(ARTEFACT_FILES.manifest), null);
-  assertEquals(await blobs.getRange(ARTEFACT_FILES.postings, 0, 4), null);
+  assertEquals(await blobs.getRange(ARTEFACT_FILES.tokens, 0, 4), null);
 });
 
 Deno.test("the corpus fingerprint tracks content, not mtime", async () => {

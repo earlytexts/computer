@@ -16,12 +16,13 @@ import {
   type CountRange,
   COUNTS_BIN,
   COUNTS_JSON,
+  COUNTS_LEMMA_OF,
   type CountsIndex,
   type Manifest,
   uint32s,
 } from "../artefacts.ts";
 import { type Blobs, readRanges, required } from "../blobs.ts";
-import { once } from "./tables.ts";
+import { once } from "./memo.ts";
 
 export type CountStore = {
   /** Total tokens in the editions `mask` marks (1 = in). */
@@ -30,6 +31,14 @@ export type CountStore = {
   sum: (kind: CountKind, mask: ArrayLike<number>) => Promise<Float64Array>;
   /** The group labels of a grouping, parallel to its counts. */
   labels: (grouping: CountGrouping) => Promise<string[]>;
+  /**
+   * Each surface's group at a grouping — its default reading's lemma, or
+   * itself for `exact` — with the groups' labels (what collocations count
+   * context words under).
+   */
+  groups: (
+    grouping: CountGrouping,
+  ) => Promise<{ groupOf: ArrayLike<number>; labels: string[] }>;
 };
 
 /**
@@ -51,6 +60,9 @@ export const createCountStore = (
     lemma: once(() => readLabels(blobs, "lemma")),
     exact: once(() => readLabels(blobs, "exact")),
   };
+  const lemmaOf = once(async () =>
+    uint32s(required(COUNTS_LEMMA_OF, await blobs.get(COUNTS_LEMMA_OF)))
+  );
 
   return {
     tokens: async (mask) => {
@@ -82,6 +94,16 @@ export const createCountStore = (
       return out;
     },
     labels: (grouping) => labels[grouping](),
+    groups: async (grouping) => {
+      const names = await labels[grouping]();
+      if (grouping === "lemma") {
+        return { groupOf: await lemmaOf(), labels: names };
+      }
+      return {
+        groupOf: Uint32Array.from({ length: names.length }, (_, id) => id),
+        labels: names,
+      };
+    },
   };
 };
 

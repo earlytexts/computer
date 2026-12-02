@@ -30,8 +30,6 @@
  * `version` handling (edited primary, original via the overlay) matches.
  */
 
-import type { ServeArtefacts } from "../artefacts.ts";
-
 /** Which type level terms are grouped and reported at. */
 export type KeyMode = "lemma" | "form" | "exact";
 
@@ -113,31 +111,6 @@ export const keyness = (
     (x.term < y.term ? -1 : 1)
   );
   return rows.slice(0, options.limit);
-};
-
-/**
- * A static surface -> group map at a mode's level, grouping each surface by its
- * *default* reading (its first lemma word for `lemma`/`form`, its own spelling
- * for `exact`). For consumers that count over the surface-keyed token stream
- * (collocations, whose `tokens.bin` carries no per-occurrence reading), where a
- * surface's default reading is the right approximation.
- */
-export const surfaceGroups = (
-  artefacts: ServeArtefacts,
-  mode: KeyMode,
-): { groupOf: Int32Array; labels: string[] } => {
-  const { vocab, lemmas } = artefacts;
-  const surfaces = vocab.surfaces.length;
-  const groupOf = new Int32Array(surfaces);
-  if (mode === "exact") {
-    for (let id = 0; id < surfaces; id++) groupOf[id] = id;
-    return { groupOf, labels: vocab.surfaces };
-  }
-  const index = new Map(lemmas.map((lemma, group) => [lemma, group]));
-  for (let id = 0; id < surfaces; id++) {
-    groupOf[id] = index.get(vocab.readings[id][0][0].lemma)!;
-  }
-  return { groupOf, labels: lemmas };
 };
 
 const LOG2 = Math.log(2);

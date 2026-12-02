@@ -16,6 +16,7 @@ import type {
   Manifest,
   ServeArtefacts,
   SkeletonSection,
+  UnitCitation,
   WorkEntry,
 } from "../artefacts.ts";
 import {
@@ -32,7 +33,6 @@ import {
   type KeyMode,
   keyness,
   lineParts,
-  lookupId,
   type MatchLevel,
   matchRanges,
   MAX_SIMILAR,
@@ -46,9 +46,9 @@ import {
   type SearchOptions,
   similarKey,
   type Sort,
-  surfaceIds,
   targetDocs,
   tokenize,
+  wordList,
 } from "../text/mod.ts";
 import {
   type BlockStore,
@@ -433,13 +433,15 @@ const MAX_PER_PAGE = 100;
 
 /**
  * The citation fields shared by a search result and a concordance line: who
- * wrote the matched block and where it sits. Read from the edition manifest and
- * the unit tables by the hit's unit index.
+ * wrote the matched block and where it sits. Read from the edition manifest
+ * and the unit's citation strings (read by range for a page's units).
  */
-const citation = (artefacts: ServeArtefacts, unitIndex: number) => {
-  const { units, manifest } = artefacts;
-  const ref = manifest.editions[units.edition[unitIndex]];
-  const sectionPath = units.sectionPath[unitIndex];
+const citation = (
+  artefacts: ServeArtefacts,
+  unitIndex: number,
+  cite: UnitCitation,
+) => {
+  const ref = artefacts.manifest.editions[artefacts.units.edition[unitIndex]];
   return {
     authors: ref.authors,
     authorNames: ref.authorNames,
@@ -447,9 +449,9 @@ const citation = (artefacts: ServeArtefacts, unitIndex: number) => {
     work: ref.work,
     workBreadcrumb: ref.workBreadcrumb,
     edition: ref.edition,
-    sectionPath: sectionPath === "" ? [] : sectionPath.split("/"),
-    sectionTitle: units.sectionTitle[unitIndex],
-    blockId: units.blockId[unitIndex],
+    sectionPath: cite.sectionPath === "" ? [] : cite.sectionPath.split("/"),
+    sectionTitle: cite.sectionTitle,
+    blockId: cite.blockId,
   };
 };
 
@@ -490,7 +492,7 @@ export const frequencyResponse = async (
 
   // Each phrase match contributes phraseLength positions; dividing recovers
   // the occurrence count without re-running phrase matching.
-  const phraseLength = Math.max(1, parseQuery(artefacts, q).length);
+  const phraseLength = Math.max(1, (await parseQuery(artefacts, q)).length);
   const { units, manifest, editionUnits } = artefacts;
 
   // Total token count per edition index (summed once, reused across groups).
@@ -753,13 +755,14 @@ export const collocationsResponse = async (
   };
   if (q === "") return empty;
 
-  // The node word's surfaces, united across the query's words at the match level.
-  const nodeSurfaces = new Set<number>();
-  for (const word of parseQuery(artefacts, q)) {
-    for (const id of surfaceIds(artefacts, word.surface, match)) {
-      nodeSurfaces.add(id);
-    }
-  }
+  // The node word's surfaces and lists, united across the query's words at
+  // the match level.
+  const lists = await Promise.all(
+    (await parseQuery(artefacts, q)).map((word) =>
+      wordList(artefacts.index, word.surface, match)
+    ),
+  );
+  const nodeSurfaces = new Set(lists.flatMap((list) => list.members));
   if (nodeSurfaces.size === 0) return empty;
 
   const { manifest, units } = artefacts;
@@ -775,9 +778,8 @@ export const collocationsResponse = async (
   // The in-scope units that contain the node word — the only ones whose token
   // streams must be read (windows never reach beyond a unit).
   const nodeUnitIndices = new Set<number>();
-  for (
-    const { pairs } of await artefacts.postings.surfaces([...nodeSurfaces])
-  ) {
+  for (const { level, ref } of lists.filter((list) => list.ref)) {
+    const pairs = await artefacts.index.list(level, ref!, "edited");
     for (let i = 0; i < pairs.length; i += 2) {
       const unit = pairs[i];
       if (inScope[units.edition[unit]] === 1) nodeUnitIndices.add(unit);
@@ -788,17 +790,12 @@ export const collocationsResponse = async (
     surfaceTotals: () => counts.sum("edited-exact", inScope),
   };
   const result = await collocations(
-    artefacts,
+    await counts.groups(mode === "exact" ? "exact" : "lemma"),
     scopeCounts,
     nodeSurfaces,
     (visit) =>
       tokens.each([...nodeUnitIndices], (_unit, surfaces) => visit(surfaces)),
-    {
-      mode,
-      window,
-      minCount,
-      limit,
-    },
+    { window, minCount, limit },
   );
   return {
     q,
@@ -1120,6 +1117,7 @@ export const searchResponse = async (
     version,
   );
   const { items: pageHits, pages } = paginate(hits, page, perPage);
+  const cites = await artefacts.citations(pageHits.map((hit) => hit.unitIndex));
   return {
     q,
     match: options.match,
@@ -1129,13 +1127,13 @@ export const searchResponse = async (
     total: hits.length,
     page,
     pages,
-    results: await Promise.all(pageHits.map(async (hit) => {
+    results: await Promise.all(pageHits.map(async (hit, i) => {
       // Positions index into the version's tokenization; markit's highlight
       // resolves the block to that version and injects the marks in one walk.
       const block: Block = await store.unitBlock(hit.unitIndex);
       const ranges = matchRanges(block, hit.positions, version);
       return {
-        ...citation(artefacts, hit.unitIndex),
+        ...citation(artefacts, hit.unitIndex, cites[i]),
         score: hit.score,
         block: highlight(block, ranges, version),
       };
@@ -1153,9 +1151,9 @@ const DEFAULT_CONCORDANCE_WINDOW = 6;
  * Keyword-in-context lines for a phrase: one line per occurrence (not per
  * block), each with a trimmed window of context on either side. Reuses search's
  * matching, edition scoping, and version handling, then expands every hit's
- * matched positions into occurrences. Sorting by the words nearest the keyword
- * needs the whole occurrence list, so all matched blocks are read before the
- * page is sliced (the block store's cache absorbs the repeated reads).
+ * matched positions into occurrences. Either order is known without the text
+ * (position from the postings, a context sort from the token stream), so only
+ * the page's blocks are read.
  */
 export const concordanceResponse = async (
   store: BlockStore,
@@ -1174,7 +1172,7 @@ export const concordanceResponse = async (
   const window = clamp(params.window, DEFAULT_CONCORDANCE_WINDOW, MAX_WINDOW);
   const page = clamp(params.page, 1);
   const perPage = clamp(params.perPage, 20, MAX_PER_PAGE);
-  const phraseLen = Math.max(1, parseQuery(artefacts, q).length);
+  const phraseLen = Math.max(1, (await parseQuery(artefacts, q)).length);
   const hits = q === "" ? [] : await search(
     artefacts,
     q,
@@ -1206,7 +1204,7 @@ export const concordanceResponse = async (
     : await contextPage(
       all,
       { side: sort, phraseLen, window, page, perPage },
-      unitStreams(store, tokens, artefacts, version),
+      (units, visit) => tokens.each(units, visit, version),
     );
   const lines = (await concordanceLines(
     store,
@@ -1307,37 +1305,6 @@ type UnitStreams = (
 ) => Promise<void>;
 
 /**
- * The units' token streams in a text version. The stream holds the edited
- * text; for `original`, the units with editorial markup are tokenized from
- * their blocks instead (they are few), their tokens' surfaces looked up in
- * the vocabulary (which holds the original text's surfaces too).
- */
-const unitStreams = (
-  store: BlockStore,
-  tokens: TokenStore,
-  artefacts: ServeArtefacts,
-  version: Version,
-): UnitStreams =>
-async (units, visit) => {
-  const fromBlocks = version === "original"
-    ? units.filter((unit) => artefacts.affectedUnits.has(unit))
-    : [];
-  const skip = new Set(fromBlocks);
-  await Promise.all([
-    tokens.each(units.filter((unit) => !skip.has(unit)), visit),
-    ...fromBlocks.map(async (unit) => {
-      const block = await store.unitBlock(unit);
-      visit(
-        unit,
-        tokenize(block, { version: "original" }).map((token) =>
-          lookupId(artefacts.vocab.surfaces, fold(token.text))!
-        ),
-      );
-    }),
-  ]);
-};
-
-/**
  * Build the concordance line for each occurrence, reading each unit's block
  * once (occurrences of one unit are adjacent). Reads run one unit at a time,
  * so a long list never opens thousands of reads at once.
@@ -1351,10 +1318,11 @@ const concordanceLines = async (
   window: number,
 ): Promise<BuiltLine[]> => {
   const built: BuiltLine[] = [];
+  const cites = await artefacts.citations(wanted.map((w) => w.unitIndex));
   let unit:
     | { index: number; text: string; tokens: ReturnType<typeof tokenize> }
     | undefined;
-  for (const { unitIndex, start } of wanted) {
+  for (const [i, { unitIndex, start }] of wanted.entries()) {
     if (unit?.index !== unitIndex) {
       const block = await store.unitBlock(unitIndex);
       // One tokenizer end to end: markit's tokens index the same extracted
@@ -1367,7 +1335,7 @@ const concordanceLines = async (
     }
     const parts = lineParts(unit.text, unit.tokens, start, phraseLen, window);
     built.push({
-      ...citation(artefacts, unitIndex),
+      ...citation(artefacts, unitIndex, cites[i]),
       left: parts.left,
       keyword: parts.keyword,
       right: parts.right,

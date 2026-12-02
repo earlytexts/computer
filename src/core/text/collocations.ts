@@ -38,14 +38,11 @@
  * overlay), so collocations are an edited-text measure.
  */
 
-import type { ServeArtefacts } from "../artefacts.ts";
-import { type KeyMode, surfaceGroups } from "./keywords.ts";
+import type { KeyMode } from "./keywords.ts";
 
 export type { KeyMode };
 
 export type CollocationOptions = {
-  /** Collocate grouping level (default "lemma"). */
-  mode: KeyMode;
   /** Half-width of the context window, in tokens (so the span is ±window). */
   window: number;
   /** Minimum co-occurrence count for a collocate to be scored (noise floor). */
@@ -80,6 +77,17 @@ export type CollocationResult = {
   rows: CollocationRow[];
 };
 
+/**
+ * What collocates are counted under, at the mode's level: each surface's group
+ * (its default reading's lemma, or itself for `exact`), and the groups'
+ * labels. The default reading is the right approximation for the token
+ * stream, which carries no per-occurrence reading.
+ */
+export type CollocationGroups = {
+  groupOf: ArrayLike<number>;
+  labels: string[];
+};
+
 /** The scope's size and word counts, from the count tables. */
 export type CollocationCounts = {
   /** Total tokens in scope (N). */
@@ -108,7 +116,7 @@ const llCell = (observed: number, expected: number): number =>
  * scope, so the rates are consistent with the search/keyness counts.
  */
 export const collocations = async (
-  artefacts: ServeArtefacts,
+  groups: CollocationGroups,
   counts: CollocationCounts,
   nodeSurfaces: Set<number>,
   eachNodeUnit: (visit: (surfaces: Uint32Array) => void) => Promise<void>,
@@ -118,7 +126,7 @@ export const collocations = async (
   // An empty scope or node visits no units, and so returns `none` below.
   const none = { scopeTokens, nodeCount: 0, windowTokens: 0, rows: [] };
 
-  const { groupOf, labels } = surfaceGroups(artefacts, options.mode);
+  const { groupOf, labels } = groups;
   // The node's own groups are never reported as collocates of themselves.
   const nodeGroups = new Set<number>();
   for (const id of nodeSurfaces) nodeGroups.add(groupOf[id]);

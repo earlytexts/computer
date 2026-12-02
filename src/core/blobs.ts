@@ -1,6 +1,6 @@
 /**
  * The serve side's one storage port: read-only access to the artefacts by key
- * (a path relative to the artefacts root, such as `postings.bin` or
+ * (a path relative to the artefacts root, such as `tokens.bin` or
  * `editions/hume/thn/1739/blocks.jsonl`). The serve path never lists, writes, or
  * rebuilds; it only reads whole objects or byte ranges of them, which is all R2
  * offers cheaply and all a Worker can afford.

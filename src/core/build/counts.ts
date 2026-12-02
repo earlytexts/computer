@@ -99,7 +99,14 @@ export const buildCounts = (source: CountSource): Counts => {
       all: write(sum(vectors, () => true)),
     };
   }
-  return { index, bin: Uint32Array.from(words), labels };
+  // Each surface's default lemma group (its default reading's first word),
+  // which collocations count context words under.
+  const lemmaGroup = new Map(lemmas.map((lemma, group) => [lemma, group]));
+  const lemmaOf = Uint32Array.from(
+    vocab.readings,
+    (readings) => lemmaGroup.get(readings[0][0].lemma)!,
+  );
+  return { index, bin: Uint32Array.from(words), labels, lemmaOf };
 };
 
 /** The group ids a posting (surface id + its resolved reading) counts under. */

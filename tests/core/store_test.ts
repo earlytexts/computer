@@ -21,9 +21,9 @@ import { fold } from "@earlytexts/corpus/wire";
 import { testData, unitText } from "../helpers.ts";
 
 /** Two unit indices that belong to different editions. */
-const twoEditionUnits = (edition: number[]): [number, number] => {
+const twoEditionUnits = (edition: ArrayLike<number>): [number, number] => {
   const first = 0;
-  const other = edition.findIndex((e) => e !== edition[first]);
+  const other = Array.from(edition).findIndex((e) => e !== edition[first]);
   return [first, other];
 };
 
@@ -42,11 +42,12 @@ Deno.test("the block store evicts the least-recently-used edition past its cap",
 
 Deno.test("the token store hands back each unit's tokens as surface ids", async () => {
   const data = await testData();
-  const { units, vocab } = data.artefacts;
-  const tokens = createTokenStore(units, data.blocks);
+  const { units } = data.artefacts;
+  const { vocab } = data.built;
+  const tokens = createTokenStore(units, data.artefacts.overlay, data.blocks);
   // Every unit, in a scrambled order: each stream is its block's tokens,
   // folded, as ids into the sorted surfaces.
-  const all = units.tokenCount.map((_, unit) => unit).reverse();
+  const all = Array.from(units.tokenCount, (_, unit) => unit).reverse();
   const seen = new Map<number, string[]>();
   await tokens.each(all, (unit, surfaces) => {
     seen.set(unit, [...surfaces].map((id) => vocab.surfaces[id]));
@@ -60,6 +61,22 @@ Deno.test("the token store hands back each unit's tokens as surface ids", async 
       tokenize(block).map((token) => fold(token.text)),
     );
   }
+
+  // In the original text, a unit with editorial markup reads its original
+  // tokens; the others read as in the edited text.
+  const [edited] = data.artefacts.overlay.affectedUnits;
+  const original = new Map<number, string[]>();
+  await tokens.each([edited, 0], (unit, surfaces) => {
+    original.set(unit, [...surfaces].map((id) => vocab.surfaces[id]));
+  }, "original");
+  const block = await createBlockStore(data.artefacts, data.blocks)
+    .unitBlock(edited);
+  assertEquals(
+    original.get(edited),
+    tokenize(block, { version: "original" }).map((token) => fold(token.text)),
+  );
+  assert(original.get(edited)!.join() !== seen.get(edited)!.join());
+  assertEquals(original.get(0), seen.get(0));
 });
 
 /** Blobs that hold nothing — every read misses. */
@@ -102,7 +119,11 @@ Deno.test("a missing blocks file degrades to empty; a missing token stream is re
   const blocks = createBlockStore(data.artefacts, emptyReader);
   // The edition has no readable blocks file, so the map is empty.
   await blocks.block(0); // readEditionBlocks sees a null text and returns empty
-  const tokens = createTokenStore(data.artefacts.units, emptyReader);
+  const tokens = createTokenStore(
+    data.artefacts.units,
+    data.artefacts.overlay,
+    emptyReader,
+  );
   await assertRejects(
     () => tokens.each([0], () => {}),
     Error,

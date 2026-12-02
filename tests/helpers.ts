@@ -157,7 +157,7 @@ export const testData = (): Promise<TestData> =>
 
 /** A unit's extracted text, sliced from the built text blob. */
 export const unitText = (data: TestData, unitIndex: number): string => {
-  const { units, manifest } = data.artefacts;
+  const { units, manifest } = data.built;
   const ref = manifest.editions[units.edition[unitIndex]];
   const edition = data.built.editions.find((e) =>
     e.authors[0] === ref.authors[0] && e.work === ref.work &&

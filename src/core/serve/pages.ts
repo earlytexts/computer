@@ -24,7 +24,7 @@ import {
 } from "../pages.ts";
 import type { WorkEntry } from "../artefacts.ts";
 import type { Block } from "@earlytexts/markit";
-import { once } from "./tables.ts";
+import { lru, once } from "./memo.ts";
 import type { AuthorMeta, Version } from "../../types.ts";
 
 /** A stored response: gzipped JSON, or plain JSON when it was relabelled. */
@@ -127,28 +127,6 @@ export const createPages = (
       const json = decoder.decode(await gunzip(await page(edited)));
       return { bytes: encoder.encode(withVersion(json, version)), gzip: false };
     },
-  };
-};
-
-/**
- * A memoised loader under a small LRU: the first call for a key starts the
- * load and later calls share it, most recently used kept. A failed load is
- * dropped, so the next request retries it.
- */
-const lru = <T>(max: number) => {
-  const cache = new Map<string, Promise<T>>();
-  return (key: string, load: () => Promise<T>): Promise<T> => {
-    const cached = cache.get(key);
-    if (cached !== undefined) {
-      cache.delete(key); // reinsert as most-recently-used
-      cache.set(key, cached);
-      return cached;
-    }
-    const loading = load();
-    loading.catch(() => cache.delete(key));
-    cache.set(key, loading);
-    while (cache.size > max) cache.delete(cache.keys().next().value!);
-    return loading;
   };
 };
 
